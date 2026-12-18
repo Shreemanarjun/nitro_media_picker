@@ -265,6 +265,36 @@ inline std::string extForMime(std::string mime, const std::string& fallback = "j
     return fallback;
 }
 
+/// Builds a valid, percent-encoded file:// URI for a POSIX or Windows path.
+/// Windows drive paths become file:///C:/... and UNC paths file://server/share.
+inline std::string fileUri(const std::string& rawPath) {
+    std::string p = rawPath;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    std::string enc;
+    enc.reserve(p.size() + 16);
+    auto hex = [](unsigned char c) -> char {
+        return c < 10 ? static_cast<char>('0' + c) : static_cast<char>('A' + (c - 10));
+    };
+    for (unsigned char c : p) {
+        const bool unreserved =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':' || c == '@';
+        if (unreserved) {
+            enc += static_cast<char>(c);
+        } else {
+            enc += '%';
+            enc += hex(static_cast<unsigned char>(c >> 4));
+            enc += hex(static_cast<unsigned char>(c & 0x0F));
+        }
+    }
+    if (p.rfind("//", 0) == 0) return "file:" + enc;          // UNC: //server/share
+    if (!p.empty() && p[0] == '/') return "file://" + enc;    // POSIX: /home/...
+    const bool drive = p.size() >= 2 && p[1] == ':' &&
+                       ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'));
+    if (drive) return "file:///" + enc;                       // Windows: C:/...
+    return "file://" + enc;
+}
+
 inline PickedMedia makePicked(const fs::path& path,
                               NativeMediaKind kind,
                               const std::string& mime,
@@ -274,9 +304,7 @@ inline PickedMedia makePicked(const fs::path& path,
                               const std::string& exifJson = "") {
     PickedMedia m;
     m.path = path.u8string();
-    m.uri = "file://" + m.path;
-    // Percent-encode spaces# etc.? Dart's Uri.parse handles file:///path with
-    // raw path portions; keep the plain absolute path so it round-trips.
+    m.uri = fileUri(m.path);
     m.kind = kind;
     m.mimeType = mime;
     m.width = width;
