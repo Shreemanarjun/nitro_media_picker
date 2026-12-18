@@ -1,0 +1,536 @@
+import 'dart:async';
+import 'dart:js_interop';
+import 'dart:typed_data';
+
+import 'package:web/web.dart' as web;
+
+import 'models.dart';
+
+/// Web implementation: HTML file/camera inputs plus browser-native decode,
+/// resize and encode (OffscreenCanvas). No WASM module is loaded.
+
+final Set<String> _objectUrls = <String>{};
+int _counter = 0;
+
+MediaPickerException _err(String code, String message) =>
+    MediaPickerException(code, message);
+
+String _mimeForExtension(String ext) {
+  switch (ext.toLowerCase()) {
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'heic':
+    case 'heif':
+      return 'image/heic';
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'webm':
+      return 'video/webm';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+String _extensionForMime(String mime, {String fallback = 'bin'}) {
+  switch (mime.toLowerCase()) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/heic':
+    case 'image/heif':
+      return 'heic';
+    case 'image/webp':
+      return 'webp';
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/quicktime':
+      return 'mov';
+    case 'video/webm':
+      return 'webm';
+    default:
+      final slash = mime.indexOf('/');
+      if (slash >= 0 && slash + 1 < mime.length) {
+        return mime.substring(slash + 1);
+      }
+      return fallback;
+  }
+}
+
+String _registerUrl(web.Blob blob) {
+  final url = web.URL.createObjectURL(blob);
+  _objectUrls.add(url);
+  return url;
+}
+
+Future<Uint8List> _bytesOf(web.Blob blob) async {
+  final buffer = await blob.arrayBuffer().toDart;
+  return buffer.toDart.asUint8List();
+}
+
+Future<void> _awaitElement(web.HTMLImageElement img) async {
+  try {
+    await img.decode().toDart;
+  } catch (e) {
+    throw _err(MediaPickerErrorCode.processingFailed,
+        'The browser could not decode this image');
+  }
+}
+
+Future<({int width, int height})> _imageSize(web.Blob blob) async {
+  final url = web.URL.createObjectURL(blob);
+  try {
+    final img = web.HTMLImageElement()
+      ..src = url
+      ..decoding = 'async';
+    await _awaitElement(img);
+    return (width: img.naturalWidth, height: img.naturalHeight);
+  } finally {
+    web.URL.revokeObjectURL(url);
+  }
+}
+
+Future<({int width, int height, int durationMs})> _videoInfo(
+    web.Blob blob) async {
+  final url = web.URL.createObjectURL(blob);
+  try {
+    final video = web.HTMLVideoElement()
+      ..src = url
+      ..preload = 'metadata'
+      ..muted = true;
+    final completer = Completer<void>();
+    late final JSFunction onLoaded;
+    late final JSFunction onError;
+    onLoaded = ((web.Event _) {
+      if (!completer.isCompleted) completer.complete();
+    }).toJS;
+    onError = ((web.Event _) {
+      if (!completer.isCompleted) {
+        completer.completeError(_err(MediaPickerErrorCode.processingFailed,
+            'The browser could not read this video'));
+      }
+    }).toJS;
+    video.addEventListener('loadedmetadata', onLoaded);
+    video.addEventListener('error', onError);
+    try {
+      await completer.future.timeout(const Duration(seconds: 30));
+    } finally {
+      video.removeEventListener('loadedmetadata', onLoaded);
+      video.removeEventListener('error', onError);
+    }
+    final ms = video.duration.isFinite ? (video.duration * 1000).round() : 0;
+    return (width: video.videoWidth, height: video.videoHeight, durationMs: ms);
+  } finally {
+    web.URL.revokeObjectURL(url);
+  }
+}
+
+Future<web.Blob> _encodeImage(
+  web.Blob source,
+  PickMediaOptions options,
+  String sourceMime,
+) async {
+  final url = web.URL.createObjectURL(source);
+  try {
+    final img = web.HTMLImageElement()
+      ..src = url
+      ..decoding = 'async';
+    await _awaitElement(img);
+    final srcW = img.naturalWidth;
+    final srcH = img.naturalHeight;
+    if (srcW <= 0 || srcH <= 0) {
+      throw _err(MediaPickerErrorCode.processingFailed,
+          'Image has invalid dimensions');
+    }
+    var scale = 1.0;
+    if (options.maxWidth > 0 && srcW > options.maxWidth) {
+      scale = options.maxWidth / srcW;
+    }
+    if (options.maxHeight > 0 && srcH > options.maxHeight) {
+      final hScale = options.maxHeight / srcH;
+      if (hScale < scale) scale = hScale;
+    }
+    final targetW = (srcW * scale).round().clamp(1, srcW);
+    final targetH = (srcH * scale).round().clamp(1, srcH);
+
+    final noReencode = options.format == OutputFormat.original &&
+        targetW == srcW &&
+        targetH == srcH;
+    if (noReencode) return source;
+
+    String mime;
+    switch (options.format) {
+      case OutputFormat.jpeg:
+        mime = 'image/jpeg';
+      case OutputFormat.png:
+        mime = 'image/png';
+      case OutputFormat.heic:
+        // Browsers cannot encode HEIC; JPEG is the closest lossy format.
+        mime = 'image/jpeg';
+      case OutputFormat.original:
+        mime = const {'image/jpeg': 'image/jpeg', 'image/png': 'image/png'}
+                .containsKey(sourceMime)
+            ? sourceMime
+            : 'image/jpeg';
+    }
+
+    final canvas = web.OffscreenCanvas(targetW, targetH);
+    final ctx = canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D?;
+    if (ctx == null) {
+      throw _err(MediaPickerErrorCode.processingFailed,
+          'Canvas 2D is not available in this browser');
+    }
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    final encodeOptions = web.ImageEncodeOptions(
+      type: mime,
+      quality: mime == 'image/png' ? 1 : options.quality,
+    );
+    final blob = await canvas.convertToBlob(encodeOptions).toDart;
+    return blob;
+  } finally {
+    web.URL.revokeObjectURL(url);
+  }
+}
+
+Future<PickedAsset> _assetFromBlob(
+  web.Blob blob, {
+  required String fileName,
+  required MediaKind kind,
+  required PickMediaOptions options,
+  String? assetId,
+}) async {
+  final declaredMime = blob.type.isEmpty
+      ? _mimeForExtension(fileName.split('.').last)
+      : blob.type;
+  final isVideo = kind == MediaKind.video || declaredMime.startsWith('video/');
+  if (isVideo) {
+    final info = await _videoInfo(blob);
+    final url = _registerUrl(blob);
+    return PickedAsset(
+      path: url,
+      uri: url,
+      kind: MediaKind.video,
+      mimeType: declaredMime,
+      width: info.width,
+      height: info.height,
+      fileSize: blob.size,
+      fileName: fileName,
+      durationMs: info.durationMs,
+      assetId: assetId,
+      exif: options.includeExif
+          ? <String, dynamic>{
+              'ImageWidth': info.width,
+              'ImageHeight': info.height,
+            }
+          : null,
+    );
+  }
+
+  final before = await _imageSize(blob);
+  final encoded = await _encodeImage(blob, options, declaredMime);
+  final after = options.format == OutputFormat.original &&
+          options.maxWidth == 0 &&
+          options.maxHeight == 0
+      ? before
+      : await _imageSize(encoded);
+  final outMime = encoded.type.isEmpty
+      ? (options.format == OutputFormat.png ? 'image/png' : 'image/jpeg')
+      : encoded.type;
+  final extension = _extensionForMime(outMime);
+  final outName = options.format == OutputFormat.original &&
+          options.maxWidth == 0 &&
+          options.maxHeight == 0
+      ? fileName
+      : 'mmp_${DateTime.now().millisecondsSinceEpoch}_${_counter += 1}.$extension';
+  final url = _registerUrl(encoded);
+  Map<String, dynamic>? exif;
+  if (options.includeExif) {
+    // Browsers strip metadata from canvas-encoded output; the original EXIF
+    // stays available when the file is passed through untouched.
+    exif = <String, dynamic>{
+      'ImageWidth': after.width,
+      'ImageHeight': after.height,
+    };
+    if (!identical(encoded, blob)) {
+      try {
+        final parsed = _parseJpegExif(await _bytesOf(blob));
+        if (parsed.isNotEmpty) exif = parsed;
+      } catch (_) {}
+    }
+  }
+  return PickedAsset(
+    path: url,
+    uri: url,
+    kind: MediaKind.image,
+    mimeType: outMime,
+    width: after.width,
+    height: after.height,
+    fileSize: encoded.size,
+    fileName: outName,
+    durationMs: 0,
+    assetId: assetId,
+    exif: exif,
+  );
+}
+
+Future<List<web.File>> _showFileInput({
+  required String accept,
+  required bool multiple,
+  String? capture,
+}) {
+  final completer = Completer<List<web.File>>();
+  final input = web.HTMLInputElement()
+    ..type = 'file'
+    ..accept = accept
+    ..multiple = multiple
+    ..style.display = 'none';
+  if (capture != null) input.capture = capture;
+  web.document.body?.appendChild(input);
+
+  late final JSFunction onChange;
+  late final JSFunction onCancel;
+  void finish(List<web.File> files) {
+    if (completer.isCompleted) return;
+    input.removeEventListener('change', onChange);
+    input.removeEventListener('cancel', onCancel);
+    input.remove();
+    completer.complete(files);
+  }
+
+  onChange = ((web.Event _) {
+    final list = input.files;
+    final files = <web.File>[];
+    if (list != null) {
+      for (var i = 0; i < list.length; i++) {
+        final f = list.item(i);
+        if (f != null) files.add(f);
+      }
+    }
+    finish(files);
+  }).toJS;
+  onCancel = ((web.Event _) => finish(const <web.File>[])).toJS;
+  input.addEventListener('change', onChange);
+  input.addEventListener('cancel', onCancel);
+  input.click();
+  return completer.future;
+}
+
+bool _busy = false;
+
+Future<T> _exclusive<T>(Future<T> Function() run) async {
+  if (_busy) {
+    throw _err(MediaPickerErrorCode.busy,
+        'A picker or camera from nitro_media_picker is already open');
+  }
+  _busy = true;
+  try {
+    return await run();
+  } finally {
+    _busy = false;
+  }
+}
+
+String _acceptFor(List<MediaKind> kinds) {
+  final hasImage = kinds.contains(MediaKind.image);
+  final hasVideo = kinds.contains(MediaKind.video);
+  if (hasImage && hasVideo) return 'image/*,video/*';
+  return hasVideo ? 'video/*' : 'image/*';
+}
+
+Future<PickResult> platformPickMedia(PickMediaOptions o) => _exclusive(() async {
+      final accept = _acceptFor(o.mediaKinds);
+      final files = await _showFileInput(
+        accept: accept,
+        multiple: o.selectionLimit != 1,
+      );
+      if (files.isEmpty) return const PickResult.canceled();
+      var selected = files;
+      if (o.selectionLimit > 0 && files.length > o.selectionLimit) {
+        selected = files.take(o.selectionLimit).toList();
+      }
+      final assets = <PickedAsset>[];
+      for (final file in selected) {
+        final mime = file.type.isEmpty ? _mimeForExtension(file.name.split('.').last) : file.type;
+        final kind = mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
+        if (kind == MediaKind.image && !o.mediaKinds.contains(MediaKind.image)) {
+          throw _err(MediaPickerErrorCode.unsupportedMedia,
+              'Picked item is not one of the requested media kinds');
+        }
+        if (kind == MediaKind.video && !o.mediaKinds.contains(MediaKind.video)) {
+          throw _err(MediaPickerErrorCode.unsupportedMedia,
+              'Picked item is not one of the requested media kinds');
+        }
+        assets.add(await _assetFromBlob(file, fileName: file.name, kind: kind, options: o));
+      }
+      return PickResult.picked(assets);
+    });
+
+Future<PickResult> platformCaptureMedia(CaptureMediaOptions o) =>
+    _exclusive(() async {
+      final accept = o.kind == MediaKind.video ? 'video/*' : 'image/*';
+      final files = await _showFileInput(
+        accept: accept,
+        multiple: false,
+        capture: o.camera == CameraDevice.front ? 'user' : 'environment',
+      );
+      if (files.isEmpty) return const PickResult.canceled();
+      final file = files.first;
+      final pick = PickMediaOptions(
+        mediaKinds: [o.kind],
+        maxWidth: o.maxWidth,
+        maxHeight: o.maxHeight,
+        quality: o.quality,
+        format: o.format,
+        includeExif: o.includeExif,
+      );
+      final asset = await _assetFromBlob(file,
+          fileName: file.name, kind: o.kind, options: pick);
+      return PickResult.picked([asset]);
+    });
+
+Future<PickResult?> platformGetPendingResult() async => null;
+
+bool platformIsCameraAvailable() => web.window.isSecureContext;
+
+Future<int> platformClearCache() async {
+  final urls = _objectUrls.toList();
+  for (final url in urls) {
+    try {
+      web.URL.revokeObjectURL(url);
+    } catch (_) {}
+  }
+  _objectUrls.clear();
+  return urls.length;
+}
+
+Future<PickedAsset> platformProcessFile(String path, PickMediaOptions o) async {
+  final response = await web.window.fetch(path.toJS).toDart;
+  if (!response.ok) {
+    throw _err(MediaPickerErrorCode.processingFailed,
+        'Could not fetch $path (${response.status})');
+  }
+  final blob = await response.blob().toDart;
+  final name = path.split('/').last;
+  final mime = blob.type.isEmpty ? _mimeForExtension(name.split('.').last) : blob.type;
+  final kind = mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
+  return _assetFromBlob(blob, fileName: name, kind: kind, options: o);
+}
+
+Future<PickedAsset> platformProcessEncodedImage(
+  Uint8List data,
+  String extension,
+  PickMediaOptions o,
+) async {
+  final mime = _mimeForExtension(extension);
+  final bytes = data.toJS;
+  final file = web.File(
+    [bytes].toJS,
+    'image.$extension',
+    web.FilePropertyBag(type: mime),
+  );
+  return _assetFromBlob(file, fileName: 'image.$extension', kind: MediaKind.image, options: o);
+}
+
+/// Minimal JPEG EXIF reader for the web backend: returns a JSON-friendly map
+/// of the common tags (Make, Model, Orientation, timestamps, GPS) when found.
+Map<String, dynamic> _parseJpegExif(Uint8List bytes) {
+  if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return const {};
+  var offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] != 0xFF) break;
+    final marker = bytes[offset + 1];
+    if (marker == 0xD9 || marker == 0xDA) break;
+    if (offset + 4 > bytes.length) break;
+    final len = (bytes[offset + 2] << 8) | bytes[offset + 3];
+    if (len < 2 || offset + 2 + len > bytes.length) break;
+    if (marker == 0xE1 && len >= 10) {
+      final start = offset + 4;
+      if (bytes[start] == 0x45 &&
+          bytes[start + 1] == 0x78 &&
+          bytes[start + 2] == 0x69 &&
+          bytes[start + 3] == 0x66) {
+        return _readTiff(bytes, start + 6);
+      }
+    }
+    offset += 2 + len;
+  }
+  return const {};
+}
+
+Map<String, dynamic> _readTiff(Uint8List b, int tiff) {
+  if (tiff + 8 > b.length) return const {};
+  final little = b[tiff] == 0x49;
+  int u16(int o) =>
+      little ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
+  int u32(int o) => little
+      ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24))
+      : ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+  if (u16(tiff + 2) != 42) return const {};
+  final ifd = tiff + u32(tiff + 4);
+  if (ifd + 2 > b.length) return const {};
+  final count = u16(ifd);
+  const names = <int, String>{
+    0x010F: 'Make',
+    0x0110: 'Model',
+    0x0112: 'Orientation',
+    0x0132: 'DateTime',
+    0x9003: 'DateTimeOriginal',
+    0x829A: 'ExposureTime',
+    0x829D: 'FNumber',
+    0x8827: 'ISOSpeedRatings',
+    0x920A: 'FocalLength',
+    0x0100: 'ImageWidth',
+    0x0101: 'ImageHeight',
+  };
+  final out = <String, dynamic>{};
+  String readAscii(int off, int n) {
+    final codes = <int>[];
+    for (var i = 0; i < n && off + i < b.length; i++) {
+      final c = b[off + i];
+      if (c == 0) break;
+      codes.add(c);
+    }
+    return String.fromCharCodes(codes).trim();
+  }
+
+  int? readNumber(int type, int n, int valueOff) {
+    if (type == 3) return u16(valueOff);
+    if (type == 4) return u32(valueOff);
+    if (type == 5) {
+      final num = u32(valueOff);
+      final den = u32(valueOff + 4);
+      return den == 0 ? null : (num / den * 1000).round();
+    }
+    return null;
+  }
+
+  for (var i = 0; i < count; i++) {
+    final e = ifd + 2 + i * 12;
+    if (e + 12 > b.length) break;
+    final tag = u16(e);
+    final type = u16(e + 2);
+    final n = u32(e + 4);
+    final valueOff = (type == 2 && n > 4) || (type == 7) ? tiff + u32(e + 8) : e + 8;
+    final name = names[tag];
+    if (name == null) continue;
+    if (type == 2) {
+      final s = readAscii(valueOff, n);
+      if (s.isNotEmpty) out[name] = s;
+    } else {
+      final num = readNumber(type, n, valueOff);
+      if (num != null) out[name] = num;
+    }
+  }
+  return out;
+}

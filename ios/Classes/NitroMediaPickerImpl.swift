@@ -1,0 +1,375 @@
+import Foundation
+import UIKit
+import PhotosUI
+import AVFoundation
+import ImageIO
+
+/// iOS implementation of HybridNitroMediaPickerProtocol.
+///
+/// Picking uses the system photo picker (PHPickerViewController, iOS 14+),
+/// which needs no photo-library permission. Capturing uses the system camera
+/// (UIImagePickerController). Files are copied into the app cache folder;
+/// image resizing/re-encoding happens off the main thread through ImageIO.
+public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @unchecked Sendable {
+    private let busy = MPBusyLock()
+    private var pickerDelegate: AnyObject?
+    private var systemPickerDelegate: SystemPickerDelegate?
+
+    // MARK: - Camera availability
+
+    public func isCameraAvailable() -> Bool {
+        if Thread.isMainThread {
+            return UIImagePickerController.isSourceTypeAvailable(.camera)
+        }
+        return DispatchQueue.main.sync {
+            UIImagePickerController.isSourceTypeAvailable(.camera)
+        }
+    }
+
+    // MARK: - Pick media
+
+    public func pickMedia(options: NativePickerOptions) async throws -> [PickedMedia] {
+        guard busy.tryAcquire() else {
+            throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
+        }
+        defer { busy.release() }
+
+        if #available(iOS 14.0, *) {
+            return try await pickWithPHPicker(options: options)
+        }
+        return try await pickWithLegacyPicker(options: options)
+    }
+
+    @available(iOS 14.0, *)
+    private func pickWithPHPicker(options: NativePickerOptions) async throws -> [PickedMedia] {
+        let results: [PHPickerResult] = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.main.async {
+                guard let host = Self.topViewController() else {
+                    cont.resume(throwing: MPErrors.make("E_NO_VIEW_CONTROLLER", "There is no visible view controller to present the picker from"))
+                    return
+                }
+                var config = PHPickerConfiguration(photoLibrary: .shared())
+                var filters: [PHPickerFilter] = []
+                if options.allowImages { filters.append(.images) }
+                if options.allowVideos { filters.append(.videos) }
+                if filters.count == 1 {
+                    config.filter = filters[0]
+                } else if filters.count > 1 {
+                    config.filter = PHPickerFilter.any(of: filters)
+                }
+                config.selectionLimit = options.selectionLimit <= 0 ? 0 : Int(options.selectionLimit)
+                if options.orderedSelection {
+                    if #available(iOS 15.0, *) {
+                        config.selection = .ordered
+                    }
+                }
+                config.preferredAssetRepresentationMode = .current
+
+                let picker = PHPickerViewController(configuration: config)
+                let delegate = PHPickerDelegate()
+                delegate.onFinish = { [weak self] picked in
+                    self?.pickerDelegate = nil
+                    cont.resume(returning: picked)
+                }
+                self.pickerDelegate = delegate
+                picker.delegate = delegate
+                host.present(picker, animated: true)
+            }
+        }
+        if results.isEmpty { return [] }
+
+        struct Input {
+            let url: URL
+            let kind: NativeMediaKind
+            let assetId: String
+        }
+
+        var inputs: [Input] = []
+        for result in results {
+            let kind = kindFor(result, options: options)
+            if kind == .image && !options.allowImages {
+                throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Picked item is not one of the requested media kinds")
+            }
+            if kind == .video && !options.allowVideos {
+                throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Picked item is not one of the requested media kinds")
+            }
+            let url = try await loadProviderFile(result.itemProvider, kind: kind)
+            inputs.append(Input(url: url, kind: kind, assetId: result.assetIdentifier ?? ""))
+        }
+
+        return try await mpProcessConcurrently(inputs) { input in
+            defer { try? FileManager.default.removeItem(at: input.url) }
+            if input.kind == .video {
+                return try await MPVideoProcessor.copyAndInspect(url: input.url, assetId: input.assetId)
+            }
+            return try MPImageProcessor.processFile(url: input.url, options: options, assetId: input.assetId)
+        }
+    }
+
+    @available(iOS 14.0, *)
+    private func kindFor(_ result: PHPickerResult, options: NativePickerOptions) -> NativeMediaKind {
+        let provider = result.itemProvider
+        let hasVideo = provider.hasItemConformingToTypeIdentifier("public.movie")
+        let hasImage = provider.hasItemConformingToTypeIdentifier("public.image")
+        if hasVideo && !hasImage { return .video }
+        if hasImage && !hasVideo { return .image }
+        if hasVideo && hasImage {
+            // Live Photo: pick the still image when images are allowed.
+            return options.allowImages ? .image : .video
+        }
+        return options.allowImages ? .image : .video
+    }
+
+    @available(iOS 14.0, *)
+    private func loadProviderFile(_ provider: NSItemProvider, kind: NativeMediaKind) async throws -> URL {
+        let typeId = kind == .video ? "public.movie" : "public.image"
+        return try await withCheckedThrowingContinuation { cont in
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, error in
+                if let error = error {
+                    cont.resume(throwing: MPErrors.make("E_PROCESSING_FAILED", "Could not load picked item: \(error.localizedDescription)"))
+                    return
+                }
+                guard let url = url else {
+                    cont.resume(throwing: MPErrors.make("E_PROCESSING_FAILED", "The picker returned no file for the selected item"))
+                    return
+                }
+                let ext = url.pathExtension.isEmpty
+                    ? (kind == .video ? "mp4" : "jpg")
+                    : url.pathExtension
+                let staged = MPCache.temporaryURL(extension: ext)
+                do {
+                    // The provider deletes its temporary file when this callback
+                    // returns, so copy it now before processing asynchronously.
+                    try FileManager.default.copyItem(at: url, to: staged)
+                    cont.resume(returning: staged)
+                } catch {
+                    cont.resume(throwing: MPErrors.make("E_PROCESSING_FAILED", "Could not stage picked item: \(error.localizedDescription)"))
+                }
+            }
+        }
+    }
+
+    /// iOS 13 fallback: single selection via UIImagePickerController.
+    private func pickWithLegacyPicker(options: NativePickerOptions) async throws -> [PickedMedia] {
+        let result = try await presentSystemPicker(options: options, sourceType: .photoLibrary)
+        if result.canceled { return [] }
+        return try await processPickedImageOrURL(image: result.image, url: result.url, assetId: "", pickOptions: options)
+    }
+
+    // MARK: - Capture media
+
+    public func captureMedia(options: NativeCaptureOptions) async throws -> [PickedMedia] {
+        guard busy.tryAcquire() else {
+            throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
+        }
+        defer { busy.release() }
+
+        guard isCameraAvailable() else {
+            throw MPErrors.make("E_CAMERA_UNAVAILABLE", "This device has no camera available for capture")
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        if status == .denied || status == .restricted {
+            throw MPErrors.make("E_PERMISSION_DENIED", "Camera access was denied. Enable it in Settings to capture media")
+        }
+        if status == .notDetermined {
+            let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                AVCaptureDevice.requestAccess(for: .video) { cont.resume(returning: $0) }
+            }
+            if !granted {
+                throw MPErrors.make("E_PERMISSION_DENIED", "Camera access was denied")
+            }
+        }
+
+        let pickOptions = NativePickerOptions(
+            allowImages: options.kind == .image,
+            allowVideos: options.kind == .video,
+            selectionLimit: 1,
+            orderedSelection: false,
+            maxWidth: options.maxWidth,
+            maxHeight: options.maxHeight,
+            quality: options.quality,
+            format: options.format,
+            includeExif: options.includeExif
+        )
+
+        let result = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SystemPickerResult, Error>) in
+            DispatchQueue.main.async {
+                guard let host = Self.topViewController() else {
+                    cont.resume(throwing: MPErrors.make("E_NO_VIEW_CONTROLLER", "There is no visible view controller to present the camera from"))
+                    return
+                }
+                let picker = UIImagePickerController()
+                picker.sourceType = .camera
+                picker.mediaTypes = [options.kind == .video ? "public.movie" : "public.image"]
+                if options.kind == .video && options.maxDurationSeconds > 0 {
+                    picker.videoMaximumDuration = TimeInterval(options.maxDurationSeconds)
+                }
+                if options.kind == .image {
+                    if options.camera == .front && UIImagePickerController.isCameraDeviceAvailable(.front) {
+                        picker.cameraDevice = .front
+                    } else if options.camera == .back && UIImagePickerController.isCameraDeviceAvailable(.rear) {
+                        picker.cameraDevice = .rear
+                    }
+                }
+                let delegate = SystemPickerDelegate()
+                delegate.onFinish = { [weak self] picked in
+                    self?.systemPickerDelegate = nil
+                    cont.resume(returning: picked)
+                }
+                self.systemPickerDelegate = delegate
+                picker.delegate = delegate
+                host.present(picker, animated: true)
+            }
+        }
+        if result.canceled { return [] }
+
+        if options.kind == .video {
+            guard let url = result.url else {
+                throw MPErrors.make("E_PROCESSING_FAILED", "The camera returned no video")
+            }
+            let media = try await MPVideoProcessor.copyAndInspect(url: url)
+            return [media]
+        }
+        return try await processPickedImageOrURL(image: result.image, url: result.url, assetId: "", pickOptions: pickOptions)
+    }
+
+    private func presentSystemPicker(options: NativePickerOptions, sourceType: UIImagePickerController.SourceType) async throws -> SystemPickerResult {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SystemPickerResult, Error>) in
+            DispatchQueue.main.async {
+                guard let host = Self.topViewController() else {
+                    cont.resume(throwing: MPErrors.make("E_NO_VIEW_CONTROLLER", "There is no visible view controller to present the picker from"))
+                    return
+                }
+                guard UIImagePickerController.isSourceTypeAvailable(sourceType) else {
+                    cont.resume(throwing: MPErrors.make("E_PRESENTATION_FAILED", "The system picker is not available"))
+                    return
+                }
+                let picker = UIImagePickerController()
+                picker.sourceType = sourceType
+                var mediaTypes: [String] = []
+                if options.allowImages { mediaTypes.append("public.image") }
+                if options.allowVideos { mediaTypes.append("public.movie") }
+                picker.mediaTypes = mediaTypes
+                let delegate = SystemPickerDelegate()
+                delegate.onFinish = { [weak self] picked in
+                    self?.systemPickerDelegate = nil
+                    cont.resume(returning: picked)
+                }
+                self.systemPickerDelegate = delegate
+                picker.delegate = delegate
+                host.present(picker, animated: true)
+            }
+        }
+    }
+
+    private func processPickedImageOrURL(
+        image: UIImage?,
+        url: URL?,
+        assetId: String,
+        pickOptions: NativePickerOptions
+    ) async throws -> [PickedMedia] {
+        if let url = url {
+            let ext = url.pathExtension.lowercased()
+            if MPKinds.isVideo(ext) {
+                let media = try await MPVideoProcessor.copyAndInspect(url: url, assetId: assetId)
+                return [media]
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            return [try MPImageProcessor.processFile(url: url, options: pickOptions, assetId: assetId)]
+        }
+        if let image = image {
+            guard let data = image.jpegData(compressionQuality: 0.95) else {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not encode captured photo")
+            }
+            let temp = MPCache.temporaryURL(extension: "jpg")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try data.write(to: temp)
+            return [try MPImageProcessor.processFile(url: temp, options: pickOptions, assetId: assetId)]
+        }
+        throw MPErrors.make("E_PROCESSING_FAILED", "The picker returned no media")
+    }
+
+    // MARK: - Pending result / cache
+
+    public func getPendingResult() async throws -> [PickedMedia] {
+        // The picker runs inside the app process on iOS, so there is never a
+        // result left behind after an app restart.
+        return []
+    }
+
+    public func clearCache() async throws -> Int64 {
+        return try MPCache.clear()
+    }
+
+    // MARK: - Processing hooks
+
+    public func processEncodedImage(data: Data, fileExtension: String, options: NativePickerOptions) async throws -> PickedMedia {
+        return try MPImageProcessor.processEncoded(data: data, fileExtension: fileExtension, options: options)
+    }
+
+    public func processFile(path: String, options: NativePickerOptions) async throws -> PickedMedia {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "File not found: \(path)")
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.lowercased()
+        if MPKinds.isVideo(ext) {
+            return try await MPVideoProcessor.copyAndInspect(url: url)
+        }
+        return try MPImageProcessor.processFile(url: url, options: options)
+    }
+
+    // MARK: - Presentation helpers
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap { $0.windows }
+        let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first
+        var current = window?.rootViewController
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+}
+
+@available(iOS 14.0, *)
+private final class PHPickerDelegate: NSObject, PHPickerViewControllerDelegate {
+    var onFinish: (([PHPickerResult]) -> Void)?
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true) { [weak self] in
+            self?.onFinish?(results)
+        }
+    }
+}
+
+private struct SystemPickerResult {
+    let image: UIImage?
+    let url: URL?
+    let canceled: Bool
+}
+
+private final class SystemPickerDelegate: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    var onFinish: ((SystemPickerResult) -> Void)?
+
+    func imagePickerController(
+        _ picker: UIImagePickerController,
+        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+    ) {
+        let image = info[.originalImage] as? UIImage
+        let url = (info[.mediaURL] as? URL) ?? (info[.imageURL] as? URL)
+        picker.dismiss(animated: true) { [weak self] in
+            self?.onFinish?(SystemPickerResult(image: image, url: url, canceled: false))
+        }
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true) { [weak self] in
+            self?.onFinish?(SystemPickerResult(image: nil, url: nil, canceled: true))
+        }
+    }
+}

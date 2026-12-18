@@ -1,0 +1,403 @@
+import Foundation
+import AppKit
+import AVFoundation
+import ImageIO
+
+/// macOS implementation of HybridNitroMediaPickerProtocol.
+///
+/// Picking uses NSOpenPanel (no special library permission; sandboxed apps
+/// need the user-selected read-only entitlement). Capturing uses
+/// AVFoundation (AVCaptureSession + AVCapturePhotoOutput / MovieFileOutput).
+public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @unchecked Sendable {
+    private let busy = MPBusyLock()
+    private var activeCamera: MacCameraController?
+
+    // MARK: - Camera availability
+
+    public func isCameraAvailable() -> Bool {
+        return AVCaptureDevice.default(for: .video) != nil
+    }
+
+    // MARK: - Pick media
+
+    public func pickMedia(options: NativePickerOptions) async throws -> [PickedMedia] {
+        guard busy.tryAcquire() else {
+            throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
+        }
+        defer { busy.release() }
+
+        let urls: [URL] = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.main.async {
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = false
+                panel.allowsMultipleSelection = options.selectionLimit != 1
+                panel.canCreateDirectories = false
+                panel.resolvesAliases = true
+                var types: [String] = []
+                if options.allowImages {
+                    types.append(contentsOf: ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff"])
+                }
+                if options.allowVideos {
+                    types.append(contentsOf: ["mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp"])
+                }
+                panel.allowedFileTypes = types
+                panel.allowsOtherFileTypes = false
+                panel.title = options.allowVideos && !options.allowImages ? "Choose a video" :
+                    (options.allowImages && !options.allowVideos ? "Choose a photo" : "Choose media")
+                NSApp.activate(ignoringOtherApps: true)
+                panel.begin { response in
+                    if response == .OK {
+                        cont.resume(returning: panel.urls)
+                    } else {
+                        cont.resume(returning: [])
+                    }
+                }
+            }
+        }
+        if urls.isEmpty { return [] }
+
+        var selected = urls
+        if options.selectionLimit > 0 && selected.count > Int(options.selectionLimit) {
+            selected = Array(selected.prefix(Int(options.selectionLimit)))
+        }
+
+        return try await mpProcessConcurrently(selected) { url in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let ext = url.pathExtension.lowercased()
+            if MPKinds.isVideo(ext) {
+                guard options.allowVideos else {
+                    throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Picked item is not one of the requested media kinds")
+                }
+                return try await MPVideoProcessor.copyAndInspect(url: url)
+            }
+            guard options.allowImages else {
+                throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Picked item is not one of the requested media kinds")
+            }
+            return try MPImageProcessor.processFile(url: url, options: options)
+        }
+    }
+
+    // MARK: - Capture media
+
+    public func captureMedia(options: NativeCaptureOptions) async throws -> [PickedMedia] {
+        guard busy.tryAcquire() else {
+            throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
+        }
+        defer { busy.release() }
+
+        guard isCameraAvailable() else {
+            throw MPErrors.make("E_CAMERA_UNAVAILABLE", "This Mac has no camera available for capture")
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        if status == .denied || status == .restricted {
+            throw MPErrors.make("E_PERMISSION_DENIED", "Camera access was denied. Enable it in System Settings to capture media")
+        }
+        if status == .notDetermined {
+            let granted = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                AVCaptureDevice.requestAccess(for: .video) { cont.resume(returning: $0) }
+            }
+            if !granted {
+                throw MPErrors.make("E_PERMISSION_DENIED", "Camera access was denied")
+            }
+        }
+
+        let capturedURL: URL? = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.main.async {
+                let controller = MacCameraController()
+                self.activeCamera = controller
+                controller.start(
+                    kind: options.kind,
+                    camera: options.camera,
+                    maxDurationSeconds: options.maxDurationSeconds
+                ) { url, error in
+                    self.activeCamera = nil
+                    if let error = error {
+                        cont.resume(throwing: error)
+                    } else {
+                        cont.resume(returning: url)
+                    }
+                }
+            }
+        }
+        guard let url = capturedURL else { return [] }
+
+        defer { try? FileManager.default.removeItem(at: url) }
+        let pickOptions = NativePickerOptions(
+            allowImages: options.kind == .image,
+            allowVideos: options.kind == .video,
+            selectionLimit: 1,
+            orderedSelection: false,
+            maxWidth: options.maxWidth,
+            maxHeight: options.maxHeight,
+            quality: options.quality,
+            format: options.format,
+            includeExif: options.includeExif
+        )
+        if options.kind == .video {
+            let media = try await MPVideoProcessor.copyAndInspect(url: url)
+            return [media]
+        }
+        return [try MPImageProcessor.processFile(url: url, options: pickOptions)]
+    }
+
+    // MARK: - Pending result / cache
+
+    public func getPendingResult() async throws -> [PickedMedia] {
+        return []
+    }
+
+    public func clearCache() async throws -> Int64 {
+        return try MPCache.clear()
+    }
+
+    // MARK: - Processing hooks
+
+    public func processEncodedImage(data: Data, fileExtension: String, options: NativePickerOptions) async throws -> PickedMedia {
+        return try MPImageProcessor.processEncoded(data: data, fileExtension: fileExtension, options: options)
+    }
+
+    public func processFile(path: String, options: NativePickerOptions) async throws -> PickedMedia {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "File not found: \(path)")
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.lowercased()
+        if MPKinds.isVideo(ext) {
+            return try await MPVideoProcessor.copyAndInspect(url: url)
+        }
+        return try MPImageProcessor.processFile(url: url, options: options)
+    }
+}
+
+// MARK: - macOS camera capture window (AVFoundation)
+
+private final class MacCameraController: NSObject, AVCapturePhotoCaptureDelegate,
+    AVCaptureFileOutputRecordingDelegate, NSWindowDelegate {
+    private let session = AVCaptureSession()
+    private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private let sessionQueue = DispatchQueue(label: "dev.shreeman.nitro_media_picker.camera")
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var window: NSWindow?
+    private var actionButton: NSButton?
+    private var statusLabel: NSTextField?
+    private var completion: ((URL?, Error?) -> Void)?
+    private var kind: NativeMediaKind = .image
+    private var maxDuration: Int64 = 0
+    private var isRecording = false
+    private var durationTimer: Timer?
+    private var finished = false
+
+    func start(
+        kind: NativeMediaKind,
+        camera: NativeCameraDevice,
+        maxDurationSeconds: Int64,
+        completion: @escaping (URL?, Error?) -> Void
+    ) {
+        self.kind = kind
+        self.maxDuration = maxDurationSeconds
+        self.completion = completion
+
+        var device: AVCaptureDevice?
+        if camera == .front {
+            device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        } else {
+            device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
+        if device == nil {
+            device = AVCaptureDevice.default(for: .video)
+        }
+        guard let captureDevice = device,
+              let input = try? AVCaptureDeviceInput(device: captureDevice) else {
+            finish(nil, MPErrors.make("E_CAMERA_UNAVAILABLE", "No camera device could be opened"))
+            return
+        }
+
+        session.beginConfiguration()
+        if kind == .image {
+            if session.canSetSessionPreset(.photo) { session.sessionPreset = .photo }
+        } else {
+            if session.canSetSessionPreset(.high) { session.sessionPreset = .high }
+        }
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            finish(nil, MPErrors.make("E_PRESENTATION_FAILED", "Could not attach the camera input"))
+            return
+        }
+        session.addInput(input)
+        if kind == .image {
+            guard session.canAddOutput(photoOutput) else {
+                session.commitConfiguration()
+                finish(nil, MPErrors.make("E_PRESENTATION_FAILED", "Could not attach the photo output"))
+                return
+            }
+            session.addOutput(photoOutput)
+        } else {
+            guard session.canAddOutput(movieOutput) else {
+                session.commitConfiguration()
+                finish(nil, MPErrors.make("E_PRESENTATION_FAILED", "Could not attach the video output"))
+                return
+            }
+            session.addOutput(movieOutput)
+        }
+        session.commitConfiguration()
+
+        buildWindow()
+        sessionQueue.async { [weak self] in
+            self?.session.startRunning()
+        }
+    }
+
+    private func buildWindow() {
+        let width: CGFloat = 640
+        let height: CGFloat = 540
+        let contentRect = NSRect(x: 0, y: 0, width: width, height: height)
+        let window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = kind == .image ? "Take Photo" : "Record Video"
+        window.center()
+        window.delegate = self
+
+        let content = NSView(frame: contentRect)
+        window.contentView = content
+
+        let previewFrame = NSRect(x: 0, y: 56, width: width, height: height - 56)
+        let previewView = NSView(frame: previewFrame)
+        previewView.wantsLayer = true
+        previewView.autoresizingMask = [.width, .height]
+        content.addSubview(previewView)
+
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.frame = previewView.bounds
+        layer.videoGravity = .resizeAspect
+        previewView.layer?.addSublayer(layer)
+        previewLayer = layer
+
+        let action = NSButton(
+            title: kind == .image ? "Take Photo" : "Start Recording",
+            target: self,
+            action: #selector(onAction)
+        )
+        action.frame = NSRect(x: 16, y: 14, width: 160, height: 32)
+        action.bezelStyle = .rounded
+        content.addSubview(action)
+        actionButton = action
+
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(onCancel))
+        cancel.frame = NSRect(x: 188, y: 14, width: 100, height: 32)
+        cancel.bezelStyle = .rounded
+        content.addSubview(cancel)
+
+        let label = NSTextField(labelWithString: kind == .video && maxDuration > 0
+            ? "Recording stops after \(maxDuration)s"
+            : "")
+        label.frame = NSRect(x: 304, y: 20, width: width - 320, height: 20)
+        label.autoresizingMask = [.width]
+        content.addSubview(label)
+        statusLabel = label
+
+        self.window = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func onAction() {
+        if kind == .image {
+            actionButton?.isEnabled = false
+            let settings = AVCapturePhotoSettings()
+            photoOutput.capturePhoto(with: settings, delegate: self)
+            return
+        }
+        if isRecording {
+            actionButton?.isEnabled = false
+            movieOutput.stopRecording()
+        } else {
+            let url = MPCache.temporaryURL(extension: "mov")
+            isRecording = true
+            actionButton?.title = "Stop Recording"
+            movieOutput.startRecording(to: url, recordingDelegate: self)
+            if maxDuration > 0 {
+                durationTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(maxDuration), repeats: false) { [weak self] _ in
+                    guard let self = self, self.isRecording else { return }
+                    self.actionButton?.isEnabled = false
+                    self.movieOutput.stopRecording()
+                }
+            }
+        }
+    }
+
+    @objc private func onCancel() {
+        finish(nil, nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if !finished {
+            finish(nil, nil)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let error = error {
+            finish(nil, MPErrors.make("E_PROCESSING_FAILED", "Capture failed: \(error.localizedDescription)"))
+            return
+        }
+        guard let data = photo.fileDataRepresentation() else {
+            finish(nil, MPErrors.make("E_PROCESSING_FAILED", "Capture produced no image data"))
+            return
+        }
+        let url = MPCache.temporaryURL(extension: "jpg")
+        do {
+            try data.write(to: url)
+            finish(url, nil)
+        } catch {
+            finish(nil, MPErrors.make("E_PROCESSING_FAILED", "Could not save capture: \(error.localizedDescription)"))
+        }
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        if let error = error {
+            let ns = error as NSError
+            let finishedOK = (ns.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+            if !finishedOK {
+                finish(nil, MPErrors.make("E_PROCESSING_FAILED", "Recording failed: \(error.localizedDescription)"))
+                return
+            }
+        }
+        finish(outputFileURL, nil)
+    }
+
+    private func finish(_ url: URL?, _ error: Error?) {
+        if finished { return }
+        finished = true
+        durationTimer?.invalidate()
+        durationTimer = nil
+        isRecording = false
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.window?.delegate = nil
+            self.window?.close()
+            self.window = nil
+        }
+        let callback = completion
+        completion = nil
+        callback?(url, error)
+    }
+}

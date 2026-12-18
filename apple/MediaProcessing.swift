@@ -1,0 +1,474 @@
+import Foundation
+import AVFoundation
+import CoreGraphics
+import ImageIO
+
+// Shared Apple (iOS + macOS) processing pipeline for nitro_media_picker.
+// Image resizing/re-encoding runs through ImageIO (no full-size copy in
+// memory); videos are copied untouched and inspected with AVFoundation.
+
+enum MPErrors {
+    static func make(_ code: String, _ message: String) -> NSError {
+        NSError(domain: code, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+final class MPBusyLock {
+    private let lock = NSLock()
+    private var busy = false
+
+    func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if busy { return false }
+        busy = true
+        return true
+    }
+
+    func release() {
+        lock.lock()
+        busy = false
+        lock.unlock()
+    }
+}
+
+enum MPKinds {
+    static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff"
+    ]
+    static let videoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp"
+    ]
+
+    static func normalizedExtension(_ ext: String) -> String {
+        switch ext.lowercased() {
+        case "jpeg": return "jpg"
+        case "heif": return "heic"
+        case "tif": return "tiff"
+        case "": return "jpg"
+        default: return ext.lowercased()
+        }
+    }
+
+    static func isVideo(_ ext: String) -> Bool {
+        return videoExtensions.contains(ext.lowercased())
+    }
+
+    static func isImage(_ ext: String) -> Bool {
+        return imageExtensions.contains(ext.lowercased())
+    }
+
+    static func mime(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "heic", "heif": return "image/heic"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "bmp": return "image/bmp"
+        case "tif", "tiff": return "image/tiff"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        case "mkv": return "video/x-matroska"
+        case "3gp": return "video/3gpp"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func uti(forExtension ext: String) -> String {
+        switch ext.lowercased() {
+        case "jpg", "jpeg": return "public.jpeg"
+        case "png": return "public.png"
+        case "heic", "heif": return "public.heic"
+        case "gif": return "com.compuserve.gif"
+        case "tiff", "tif": return "public.tiff"
+        case "webp": return "org.webmproject.webp"
+        case "mp4", "m4v": return "public.mpeg-4"
+        case "mov": return "com.apple.quicktime-movie"
+        case "webm": return "org.webmproject.webm"
+        default: return "public.data"
+        }
+    }
+
+    static func preferredExtension(forUTI uti: String) -> String {
+        switch uti {
+        case "public.jpeg": return "jpg"
+        case "public.png": return "png"
+        case "public.heic", "public.heif": return "heic"
+        case "com.compuserve.gif": return "gif"
+        case "public.tiff": return "tiff"
+        case "org.webmproject.webp": return "webp"
+        case "public.mpeg-4": return "mp4"
+        case "com.apple.quicktime-movie": return "mov"
+        case "org.webmproject.webm": return "webm"
+        default:
+            let parts = uti.split(separator: ".")
+            return parts.last.map { String($0).lowercased() } ?? "bin"
+        }
+    }
+}
+
+enum MPCache {
+    private static let counterLock = NSLock()
+    private static var counter: Int64 = 0
+
+    static var directory: URL {
+        get throws {
+            let base = try FileManager.default.url(
+                for: .cachesDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            let dir = base.appendingPathComponent("nitro_media_picker", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+    }
+
+    static func nextCounter() -> Int64 {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        counter += 1
+        return counter
+    }
+
+    static func uniqueURL(extension ext: String) throws -> URL {
+        let dir = try self.directory
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+        return dir.appendingPathComponent("mmp_\(stamp)_\(nextCounter()).\(ext)")
+    }
+
+    static func temporaryURL(extension ext: String) -> URL {
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("mmp_tmp_\(stamp)_\(nextCounter()).\(ext)")
+    }
+
+    static func fileSize(_ url: URL) -> Int64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return 0 }
+        return size.int64Value
+    }
+
+    static func clear() throws -> Int64 {
+        let fm = FileManager.default
+        let base = try fm.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        )
+        let dir = base.appendingPathComponent("nitro_media_picker", isDirectory: true)
+        guard fm.fileExists(atPath: dir.path) else { return 0 }
+        let items = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        var removed: Int64 = 0
+        for item in items {
+            do {
+                try fm.removeItem(at: item)
+                removed += 1
+            } catch {
+                // Keep clearing the rest; an in-use file can be skipped.
+            }
+        }
+        return removed
+    }
+}
+
+enum MPImageProcessor {
+    static func processFile(url: URL, options: NativePickerOptions, assetId: String = "") throws -> PickedMedia {
+        var ext = url.pathExtension.lowercased()
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Unsupported or unreadable image at \(url.path)")
+        }
+        if ext.isEmpty || !MPKinds.isImage(ext) {
+            let uti = (CGImageSourceGetType(source) as String?) ?? ""
+            ext = MPKinds.normalizedExtension(MPKinds.preferredExtension(forUTI: uti))
+            if !MPKinds.isImage(ext) { ext = "jpg" }
+        }
+        return try process(source: source, sourceURL: url, sourceData: nil, sourceExtension: ext, options: options, assetId: assetId)
+    }
+
+    static func processEncoded(data: Data, fileExtension: String, options: NativePickerOptions, assetId: String = "") throws -> PickedMedia {
+        let ext = MPKinds.normalizedExtension(fileExtension)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            throw MPErrors.make("E_UNSUPPORTED_MEDIA", "Could not decode image data")
+        }
+        return try process(source: source, sourceURL: nil, sourceData: data, sourceExtension: ext, options: options, assetId: assetId)
+    }
+
+    private static func process(
+        source: CGImageSource,
+        sourceURL: URL?,
+        sourceData: Data?,
+        sourceExtension: String,
+        options: NativePickerOptions,
+        assetId: String
+    ) throws -> PickedMedia {
+        let rawProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?) as? [CFString: Any] ?? [:]
+        let pixelWidth = (rawProps[kCGImagePropertyPixelWidth] as? NSNumber)?.int64Value ?? 0
+        let pixelHeight = (rawProps[kCGImagePropertyPixelHeight] as? NSNumber)?.int64Value ?? 0
+        let orientation = (rawProps[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swaps = [5, 6, 7, 8].contains(orientation)
+        let displayedWidth = swaps ? pixelHeight : pixelWidth
+        let displayedHeight = swaps ? pixelWidth : pixelHeight
+
+        let sourceUTI = (CGImageSourceGetType(source) as String?) ?? MPKinds.uti(forExtension: sourceExtension)
+        let sourceExt = MPKinds.normalizedExtension(sourceExtension)
+        let sourceMime = MPKinds.mime(forExtension: sourceExt)
+        let sanitized = sanitizeProperties(rawProps)
+        let exifJson: String = options.includeExif ? encodeJson(sanitized) : ""
+
+        let maxW = options.maxWidth
+        let maxH = options.maxHeight
+        let noResize = maxW <= 0 && maxH <= 0
+
+        // Fast path: keep the original file untouched unless a resize or
+        // format conversion was requested.
+        if options.format == .original && noResize {
+            let dest = try MPCache.uniqueURL(extension: sourceExt)
+            do {
+                if let sourceURL = sourceURL {
+                    try FileManager.default.copyItem(at: sourceURL, to: dest)
+                } else if let data = sourceData {
+                    try data.write(to: dest, options: .atomic)
+                } else {
+                    throw MPErrors.make("E_PROCESSING_FAILED", "No image source data")
+                }
+            } catch {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not write image: \(error.localizedDescription)")
+            }
+            return PickedMedia(
+                path: dest.path,
+                uri: dest.absoluteString,
+                kind: .image,
+                mimeType: sourceMime,
+                width: displayedWidth > 0 ? displayedWidth : 0,
+                height: displayedHeight > 0 ? displayedHeight : 0,
+                fileSize: MPCache.fileSize(dest),
+                fileName: dest.lastPathComponent,
+                durationMs: 0,
+                assetId: assetId,
+                exifJson: exifJson
+            )
+        }
+
+        // Compute the displayed target box, never scaling up.
+        var scale = 1.0
+        if maxW > 0 && displayedWidth > maxW {
+            scale = min(scale, Double(maxW) / Double(displayedWidth))
+        }
+        if maxH > 0 && displayedHeight > maxH {
+            scale = min(scale, Double(maxH) / Double(displayedHeight))
+        }
+        let targetW = max(1, Int64((Double(max(displayedWidth, 1)) * scale).rounded()))
+        let targetH = max(1, Int64((Double(max(displayedHeight, 1)) * scale).rounded()))
+
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(targetW, targetH),
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not decode image for processing")
+        }
+
+        // Resolve output format: original keeps JPEG/PNG/HEIC when resizing,
+        // everything else falls back to JPEG.
+        let format = options.format
+        let outUTI: String
+        let outExt: String
+        switch format {
+        case .jpeg:
+            outUTI = "public.jpeg"; outExt = "jpg"
+        case .png:
+            outUTI = "public.png"; outExt = "png"
+        case .heic:
+            outUTI = "public.heic"; outExt = "heic"
+        case .original:
+            if sourceUTI == "public.jpeg" {
+                outUTI = "public.jpeg"; outExt = "jpg"
+            } else if sourceUTI == "public.png" {
+                outUTI = "public.png"; outExt = "png"
+            } else if sourceUTI == "public.heic" || sourceUTI == "public.heif" {
+                outUTI = "public.heic"; outExt = "heic"
+            } else {
+                outUTI = "public.jpeg"; outExt = "jpg"
+            }
+        }
+
+        let dest = try MPCache.uniqueURL(extension: outExt)
+        guard let destination = CGImageDestinationCreateWithURL(dest as CFURL, outUTI as CFString, 1, nil) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not create \(outExt) encoder")
+        }
+        var writeProps: [CFString: Any] = [:]
+        if outUTI != "public.png" {
+            writeProps[kCGImageDestinationLossyCompressionQuality] = max(0.0, min(1.0, options.quality))
+        }
+        if options.includeExif {
+            // Keep original metadata groups, but the pixels are already
+            // orientation-correct, so the written file is upright.
+            for (key, value) in rawProps {
+                writeProps[key] = value
+            }
+            writeProps[kCGImagePropertyOrientation] = 1
+            writeProps[kCGImagePropertyPixelWidth] = cgImage.width
+            writeProps[kCGImagePropertyPixelHeight] = cgImage.height
+        }
+        CGImageDestinationAddImage(destination, cgImage, writeProps.isEmpty ? nil : writeProps as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not encode image as \(outExt)")
+        }
+
+        let outMime = MPKinds.mime(forExtension: outExt)
+        return PickedMedia(
+            path: dest.path,
+            uri: dest.absoluteString,
+            kind: .image,
+            mimeType: outMime,
+            width: Int64(cgImage.width),
+            height: Int64(cgImage.height),
+            fileSize: MPCache.fileSize(dest),
+            fileName: dest.lastPathComponent,
+            durationMs: 0,
+            assetId: assetId,
+            exifJson: exifJson
+        )
+    }
+
+    // MARK: - Metadata helpers
+
+    private static func jsonSafe(_ value: Any) -> Any? {
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue }
+            let d = number.doubleValue
+            if d.isNaN || d.isInfinite { return nil }
+            return number
+        }
+        if let string = value as? String { return string }
+        if let date = value as? Date {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        if let dict = value as? [CFString: Any] {
+            return sanitizeProperties(dict)
+        }
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                if let safe = jsonSafe(v) { out[k] = safe }
+            }
+            return out
+        }
+        if let array = value as? [Any] {
+            return array.compactMap { jsonSafe($0) }
+        }
+        if let data = value as? Data {
+            return data.base64EncodedString()
+        }
+        return nil
+    }
+
+    private static func sanitizeProperties(_ props: [CFString: Any]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (key, value) in props {
+            if let safe = jsonSafe(value) {
+                out[key as String] = safe
+            }
+        }
+        return out
+    }
+
+    private static func encodeJson(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let string = String(data: data, encoding: .utf8) else { return "" }
+        return string
+    }
+}
+
+enum MPVideoProcessor {
+    static func inspect(_ url: URL) async -> (width: Int64, height: Int64, durationMs: Int64) {
+        let asset = AVURLAsset(url: url)
+        var seconds = 0.0
+        if #available(iOS 15.0, macOS 12.0, *) {
+            if let duration = try? await asset.load(.duration) {
+                seconds = duration.seconds
+            }
+            if let track = try? await asset.loadTracks(withMediaType: .video).first {
+                let size = (try? await track.load(.naturalSize)) ?? .zero
+                let transform = (try? await track.load(.preferredTransform)) ?? .identity
+                let dims = displaySize(size, transform)
+                return (dims.width, dims.height, max(0, Int64((seconds * 1000).rounded())))
+            }
+        } else {
+            seconds = asset.duration.seconds
+            if let track = asset.tracks(withMediaType: .video).first {
+                let dims = displaySize(track.naturalSize, track.preferredTransform)
+                return (dims.width, dims.height, max(0, Int64((seconds * 1000).rounded())))
+            }
+        }
+        return (0, 0, max(0, Int64((seconds * 1000).rounded())))
+    }
+
+    private static func displaySize(_ size: CGSize, _ transform: CGAffineTransform) -> (width: Int64, height: Int64) {
+        let rect = CGRect(origin: .zero, size: size).applying(transform)
+        return (abs(Int64(rect.width.rounded())), abs(Int64(rect.height.rounded())))
+    }
+
+    static func copyAndInspect(url: URL, assetId: String = "") async throws -> PickedMedia {
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
+        let dest = try MPCache.uniqueURL(extension: ext)
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not copy video: \(error.localizedDescription)")
+        }
+        let meta = await inspect(url)
+        return PickedMedia(
+            path: dest.path,
+            uri: dest.absoluteString,
+            kind: .video,
+            mimeType: MPKinds.mime(forExtension: ext),
+            width: meta.width,
+            height: meta.height,
+            fileSize: MPCache.fileSize(dest),
+            fileName: dest.lastPathComponent,
+            durationMs: meta.durationMs,
+            assetId: assetId,
+            exifJson: ""
+        )
+    }
+}
+
+/// Processes a list of items with at most [maxConcurrent] tasks at once,
+/// preserving input order in the result.
+func mpProcessConcurrently<Item>(
+    _ items: [Item],
+    maxConcurrent: Int = 3,
+    _ work: @escaping (Item) async throws -> PickedMedia
+) async throws -> [PickedMedia] {
+    guard !items.isEmpty else { return [] }
+    var results = [PickedMedia?](repeating: nil, count: items.count)
+    let width = max(1, maxConcurrent)
+    var start = 0
+    while start < items.count {
+        let end = min(start + width, items.count)
+        try await withThrowingTaskGroup(of: (Int, PickedMedia).self) { group in
+            for index in start..<end {
+                let item = items[index]
+                group.addTask {
+                    let media = try await work(item)
+                    return (index, media)
+                }
+            }
+            for try await (index, media) in group {
+                results[index] = media
+            }
+        }
+        start = end
+    }
+    return results.compactMap { $0 }
+}

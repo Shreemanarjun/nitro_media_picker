@@ -1,0 +1,1 @@
+../../../Classes/nitro_media_picker.bridge.g.swift

@@ -1,0 +1,293 @@
+// Shared desktop (Windows + Linux) helpers for nitro_media_picker:
+// Dart-port posting wire helpers, cache files, MIME/extension mapping and
+// PickedMedia building. Platform impls provide picking and image decoding.
+#pragma once
+
+#include "nitro_media_picker.native.g.h"
+#include "dart_api_dl.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace mmp {
+
+namespace fs = std::filesystem;
+
+// ── Error / wire posting helpers ────────────────────────────────────────────
+
+inline void reportError(NitroError* err, const char* code, const std::string& message) {
+    if (err == nullptr) return;
+    err->hasError = 1;
+    err->name = strdup(code ? code : "E_UNKNOWN");
+    err->message = strdup(message.c_str());
+    err->code = nullptr;
+    err->stackTrace = nullptr;
+}
+
+/// Splits a "E_CODE: message" string thrown by the platform code.
+inline void reportException(NitroError* err, const std::string& raw) {
+    std::string code = "E_PROCESSING_FAILED";
+    std::string message = raw;
+    if (raw.size() > 3 && raw[0] == 'E' && raw[1] == '_') {
+        const size_t colon = raw.find(':');
+        if (colon != std::string::npos && colon > 2) {
+            code = raw.substr(0, colon);
+            size_t start = colon + 1;
+            while (start < raw.size() && raw[start] == ' ') start++;
+            message = raw.substr(start);
+        }
+    }
+    reportError(err, code.c_str(), message);
+}
+
+inline void postNull(int64_t port) {
+    Dart_CObject obj;
+    obj.type = Dart_CObject_kNull;
+    Dart_PostCObject_DL(port, &obj);
+}
+
+inline void postInt64(int64_t port, int64_t value) {
+    Dart_CObject obj;
+    obj.type = Dart_CObject_kInt64;
+    obj.value.as_int64 = value;
+    Dart_PostCObject_DL(port, &obj);
+}
+
+inline void postOwnedBlob(int64_t port, uint8_t* blob) {
+    if (blob == nullptr) {
+        postNull(port);
+        return;
+    }
+    Dart_CObject obj;
+    obj.type = Dart_CObject_kInt64;
+    obj.value.as_int64 = reinterpret_cast<int64_t>(blob);
+    if (!Dart_PostCObject_DL(port, &obj)) {
+        ::free(blob);
+    }
+}
+
+inline void postRecord(int64_t port, const NitroRecordWriter& writer) {
+    postOwnedBlob(port, writer.toNative());
+}
+
+/// LazyRecordList wire format:
+///   payload = [int32 count][int64 offsets x count][item bytes...]
+inline void postRecordListBlobs(int64_t port, const std::vector<std::vector<uint8_t>>& items) {
+    NitroRecordWriter w;
+    w.writeInt32(static_cast<int32_t>(items.size()));
+    int64_t pos = 4 + 8 * static_cast<int64_t>(items.size());
+    for (const auto& item : items) {
+        w.writeInt(pos);
+        pos += static_cast<int64_t>(item.size());
+    }
+    for (const auto& item : items) {
+        w.writeBytes(item.data(), item.size());
+    }
+    postRecord(port, w);
+}
+
+inline void postPicked(int64_t port, const PickedMedia& media) {
+    NitroRecordWriter w;
+    media.encodeInto(w);
+    postRecord(port, w);
+}
+
+inline void postPickedList(int64_t port, const std::vector<PickedMedia>& items) {
+    std::vector<std::vector<uint8_t>> blobs;
+    blobs.reserve(items.size());
+    for (const auto& item : items) {
+        NitroRecordWriter w;
+        item.encodeInto(w);
+        NitroCppBuffer b = w.toBuffer();
+        blobs.emplace_back(b.data, b.data + b.size);
+    }
+    postRecordListBlobs(port, blobs);
+}
+
+// ── Cache / file helpers ────────────────────────────────────────────────────
+
+inline std::string envOr(const char* name, const char* fallback) {
+    const char* v = std::getenv(name);
+    return (v != nullptr && *v != '\0') ? std::string(v) : std::string(fallback);
+}
+
+inline fs::path cacheDir() {
+#ifdef _WIN32
+    std::string base = envOr("LOCALAPPDATA", "");
+    if (base.empty()) base = envOr("TEMP", ".");
+    fs::path dir = fs::u8path(base) / "nitro_media_picker";
+#else
+    std::string base = envOr("XDG_CACHE_HOME", "");
+    if (base.empty()) {
+        const char* home = std::getenv("HOME");
+        base = home ? (std::string(home) + "/.cache") : "/tmp";
+    }
+    fs::path dir = fs::u8path(base) / "nitro_media_picker";
+#endif
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir;
+}
+
+inline fs::path uniqueFile(const std::string& ext) {
+    static std::atomic<int64_t> counter{0};
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    const int64_t n = ++counter;
+    return cacheDir() / ("mmp_" + std::to_string(ms) + "_" + std::to_string(n) + "." + ext);
+}
+
+inline int64_t fileSize(const fs::path& path) {
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    return ec ? 0 : static_cast<int64_t>(size);
+}
+
+inline bool readFileBytes(const fs::path& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.seekg(0, std::ios::end);
+    const std::streamoff size = f.tellg();
+    if (size < 0) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) f.read(reinterpret_cast<char*>(out.data()), size);
+    return f.good() || f.eof();
+}
+
+inline bool writeFileBytes(const fs::path& path, const uint8_t* data, size_t size) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    if (size > 0) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    return f.good();
+}
+
+inline bool copyFile(const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+    return !ec;
+}
+
+inline int64_t clearCache() {
+    std::error_code ec;
+    const fs::path dir = cacheDir();
+    if (!fs::exists(dir, ec)) return 0;
+    int64_t removed = 0;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        std::error_code rmEc;
+        if (fs::remove(entry.path(), rmEc)) removed++;
+    }
+    return removed;
+}
+
+// ── MIME / extension mapping ───────────────────────────────────────────────
+
+inline std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+inline std::string extOf(const std::string& path) {
+    const size_t slash = path.find_last_of("/\\");
+    const size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return "";
+    return lower(path.substr(dot + 1));
+}
+
+inline std::string normalizeExt(std::string ext) {
+    ext = lower(ext);
+    if (ext == "jpeg") return "jpg";
+    if (ext == "heif") return "heic";
+    if (ext == "tif") return "tiff";
+    if (ext.empty()) return "jpg";
+    return ext;
+}
+
+inline bool isVideoExt(const std::string& ext) {
+    const std::string e = lower(ext);
+    return e == "mp4" || e == "mov" || e == "m4v" || e == "webm" || e == "avi" || e == "mkv" || e == "3gp";
+}
+
+inline bool isImageExt(const std::string& ext) {
+    const std::string e = lower(ext);
+    return e == "jpg" || e == "jpeg" || e == "png" || e == "heic" || e == "heif" || e == "gif" ||
+           e == "webp" || e == "bmp" || e == "tif" || e == "tiff";
+}
+
+inline std::string mimeForExt(const std::string& ext) {
+    const std::string e = lower(ext);
+    if (e == "jpg" || e == "jpeg") return "image/jpeg";
+    if (e == "png") return "image/png";
+    if (e == "heic" || e == "heif") return "image/heic";
+    if (e == "gif") return "image/gif";
+    if (e == "webp") return "image/webp";
+    if (e == "bmp") return "image/bmp";
+    if (e == "tif" || e == "tiff") return "image/tiff";
+    if (e == "mp4" || e == "m4v") return "video/mp4";
+    if (e == "mov") return "video/quicktime";
+    if (e == "webm") return "video/webm";
+    if (e == "avi") return "video/x-msvideo";
+    if (e == "mkv") return "video/x-matroska";
+    if (e == "3gp") return "video/3gpp";
+    return "application/octet-stream";
+}
+
+inline std::string extForMime(std::string mime, const std::string& fallback = "jpg") {
+    const size_t semi = mime.find(';');
+    if (semi != std::string::npos) mime = mime.substr(0, semi);
+    mime = lower(mime);
+    if (mime == "image/jpeg" || mime == "image/jpg") return "jpg";
+    if (mime == "image/png") return "png";
+    if (mime == "image/heic" || mime == "image/heif") return "heic";
+    if (mime == "image/gif") return "gif";
+    if (mime == "image/webp") return "webp";
+    if (mime == "image/bmp") return "bmp";
+    if (mime == "image/tiff") return "tiff";
+    if (mime == "video/mp4") return "mp4";
+    if (mime == "video/quicktime") return "mov";
+    if (mime == "video/webm") return "webm";
+    if (mime == "video/x-msvideo") return "avi";
+    if (mime == "video/x-matroska") return "mkv";
+    if (mime == "video/3gpp") return "3gp";
+    return fallback;
+}
+
+inline PickedMedia makePicked(const fs::path& path,
+                              NativeMediaKind kind,
+                              const std::string& mime,
+                              int64_t width,
+                              int64_t height,
+                              int64_t durationMs,
+                              const std::string& exifJson = "") {
+    PickedMedia m;
+    m.path = path.u8string();
+    m.uri = "file://" + m.path;
+    // Percent-encode spaces# etc.? Dart's Uri.parse handles file:///path with
+    // raw path portions; keep the plain absolute path so it round-trips.
+    m.kind = kind;
+    m.mimeType = mime;
+    m.width = width;
+    m.height = height;
+    m.fileSize = fileSize(path);
+    m.fileName = path.filename().u8string();
+    m.durationMs = durationMs;
+    m.assetId = "";
+    m.exifJson = exifJson;
+    return m;
+}
+
+
+}  // namespace mmp

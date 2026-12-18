@@ -1,0 +1,217 @@
+package dev.shreeman.nitro_media_picker
+
+import android.Manifest
+import android.app.Activity
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.provider.MediaStore
+import android.net.Uri
+import android.os.Build
+import androidx.core.content.FileProvider
+import nitro.nitro_media_picker_module.HybridNitroMediaPickerSpec
+import nitro.nitro_media_picker_module.NativeCameraDevice
+import nitro.nitro_media_picker_module.NativeCaptureOptions
+import nitro.nitro_media_picker_module.NativeMediaKind
+import nitro.nitro_media_picker_module.NativePickerOptions
+import nitro.nitro_media_picker_module.PickedMedia
+import org.json.JSONObject
+import java.io.File
+import kotlin.math.min
+
+/**
+ * Android implementation of HybridNitroMediaPickerSpec.
+ *
+ * Picking uses the system Photo Picker (Android 13+, the Play services
+ * backport on older versions, or ACTION_OPEN_DOCUMENT as a final fallback) so
+ * no storage permission is required. Capture launches the installed camera app
+ * with a FileProvider output URI. Results survive process death through
+ * PickerCoordinator's persisted pending request.
+ */
+class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
+
+    override fun isCameraAvailable(): Boolean {
+        val context = PickerCoordinator.contextOrNull() ?: return false
+        val hasCamera = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        val hasCameraApp = Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null
+        return hasCamera && hasCameraApp
+    }
+
+    override suspend fun pickMedia(options: NativePickerOptions): List<PickedMedia> {
+        val context = PickerCoordinator.requireContext()
+        if (!PickerCoordinator.tryAcquire()) throw busyError()
+        try {
+            val activity = PickerCoordinator.requireActivity()
+            val intent = buildPickIntent(context, options)
+            val request = JSONObject()
+                .put("type", "pick")
+                .put("options", MediaProcessor.optionsToJson(options))
+                .toString()
+            val result = PickerCoordinator.launchPick(activity, intent, request)
+            if (result.resultCode != Activity.RESULT_OK) return emptyList()
+            val uris = extractUris(result.data)
+            if (uris.isEmpty()) return emptyList()
+            return MediaProcessor.processUris(context, uris, options)
+        } finally {
+            PickerCoordinator.clearPendingRequest()
+            PickerCoordinator.release()
+        }
+    }
+
+    override suspend fun captureMedia(options: NativeCaptureOptions): List<PickedMedia> {
+        val context = PickerCoordinator.requireContext()
+        if (!PickerCoordinator.tryAcquire()) throw busyError()
+        try {
+            val activity = PickerCoordinator.requireActivity()
+            ensureCameraPermissionIfDeclared(context, activity)
+
+            val isVideo = options.kind == NativeMediaKind.VIDEO
+            val ext = if (isVideo) "mp4" else "jpg"
+            val outFile = MediaProcessor.uniqueFile(context, ext)
+            val outputUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.nitro_media_picker.fileprovider",
+                outFile,
+            )
+            val intent = buildCaptureIntent(context, options, outputUri, isVideo)
+            val pickOptions = NativePickerOptions(
+                allowImages = !isVideo,
+                allowVideos = isVideo,
+                selectionLimit = 1,
+                orderedSelection = false,
+                maxWidth = options.maxWidth,
+                maxHeight = options.maxHeight,
+                quality = options.quality,
+                format = options.format,
+                includeExif = options.includeExif,
+            )
+            val request = JSONObject()
+                .put("type", "capture")
+                .put("path", outFile.absolutePath)
+                .put("options", MediaProcessor.optionsToJson(pickOptions))
+                .toString()
+            try {
+                val result = PickerCoordinator.launchCapture(activity, intent, request)
+                if (result.resultCode != Activity.RESULT_OK) {
+                    outFile.delete()
+                    return emptyList()
+                }
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    outFile.delete()
+                    return emptyList()
+                }
+                return listOf(MediaProcessor.processFile(context, outFile.absolutePath, pickOptions))
+            } finally {
+                outFile.delete()
+            }
+        } finally {
+            PickerCoordinator.clearPendingRequest()
+            PickerCoordinator.release()
+        }
+    }
+
+    override suspend fun getPendingResult(): List<PickedMedia> {
+        return PickerCoordinator.getPendingResult()
+    }
+
+    override suspend fun clearCache(): Long {
+        return MediaProcessor.clearCache(PickerCoordinator.requireContext())
+    }
+
+    override suspend fun processEncodedImage(
+        data: ByteArray,
+        fileExtension: String,
+        options: NativePickerOptions,
+    ): PickedMedia {
+        return MediaProcessor.processEncodedImage(PickerCoordinator.requireContext(), data, fileExtension, options)
+    }
+
+    override suspend fun processFile(path: String, options: NativePickerOptions): PickedMedia {
+        return MediaProcessor.processFile(PickerCoordinator.requireContext(), path, options)
+    }
+
+    // MARK: - Intents
+
+    private fun buildPickIntent(context: Context, options: NativePickerOptions): Intent {
+        val wantImages = options.allowImages
+        val wantVideos = options.allowVideos
+        val mime = when {
+            wantImages && wantVideos -> "*/*"
+            wantVideos -> "video/*"
+            else -> "image/*"
+        }
+        val pm = context.packageManager
+        if (Build.VERSION.SDK_INT >= 33) {
+            val intent = Intent(MediaStore.ACTION_PICK_IMAGES).setType(mime)
+            if (options.selectionLimit != 1L) {
+                val platformMax = MediaStore.getPickImagesMaxLimit().toLong()
+                val requested = if (options.selectionLimit <= 0) platformMax else options.selectionLimit
+                intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, min(requested, platformMax).toInt())
+            }
+            if (intent.resolveActivity(pm) != null) return intent
+        }
+        // Google Play services photo picker backport (Android 4.4+, Play services).
+        val backport = Intent("com.google.android.gms.provider.action.PICK_IMAGES").setType(mime)
+        if (backport.resolveActivity(pm) != null) {
+            if (options.selectionLimit != 1L) {
+                val requested = if (options.selectionLimit <= 0) 100L else options.selectionLimit
+                backport.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, min(requested, 100L).toInt())
+            }
+            return backport
+        }
+        // Fallback: the system document picker.
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(mime)
+        if (wantImages && wantVideos) {
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        }
+        if (options.selectionLimit != 1L) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return intent
+    }
+
+    private fun buildCaptureIntent(
+        context: Context,
+        options: NativeCaptureOptions,
+        outputUri: Uri,
+        isVideo: Boolean,
+    ): Intent {
+        val intent = Intent(if (isVideo) MediaStore.ACTION_VIDEO_CAPTURE else MediaStore.ACTION_IMAGE_CAPTURE)
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, outputUri)
+        if (isVideo && options.maxDurationSeconds > 0) {
+            intent.putExtra(MediaStore.EXTRA_DURATION_LIMIT, options.maxDurationSeconds.toInt())
+        }
+        if (options.camera == NativeCameraDevice.FRONT) {
+            // Most camera apps read this undocumented extra; those that don't ignore it.
+            intent.putExtra("android.intent.extras.CAMERA_FACING", 1)
+        }
+        intent.clipData = ClipData.newRawUri("output", outputUri)
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (intent.resolveActivity(context.packageManager) == null) {
+            throw IllegalStateException("E_CAMERA_UNAVAILABLE: No camera app is available on this device")
+        }
+        return intent
+    }
+
+    private suspend fun ensureCameraPermissionIfDeclared(context: Context, activity: Activity) {
+        val declared = try {
+            val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+            info.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!declared) return
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) return
+        val granted = PickerCoordinator.requestPermission(activity, Manifest.permission.CAMERA)
+        if (!granted) {
+            throw IllegalStateException("E_PERMISSION_DENIED: Camera access was denied")
+        }
+    }
+
+    private fun busyError(): IllegalStateException =
+        IllegalStateException("E_BUSY: A picker or camera from nitro_media_picker is already open")
+}

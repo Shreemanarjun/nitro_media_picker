@@ -1,0 +1,1 @@
+../../../Classes/SwiftNitroMediaPickerPlugin.swift

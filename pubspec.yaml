@@ -1,0 +1,62 @@
+name: nitro_media_picker
+description: >-
+  High-performance media picker for Flutter across Android, iOS, macOS, Windows,
+  Linux and Web. Pick photos and videos or capture them with the camera through
+  native system pickers and Nitro FFI, with optional resizing, re-encoding and
+  EXIF handling.
+version: 0.1.0
+homepage: https://github.com/Shreemanarjun/nitro_media_picker
+repository: https://github.com/Shreemanarjun/nitro_media_picker
+issue_tracker: https://github.com/Shreemanarjun/nitro_media_picker/issues
+documentation: https://nitro.shreeman.dev
+topics:
+  - media
+  - picker
+  - image-picker
+  - nitro
+  - ffi
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+environment:
+  sdk: ^3.7.0
+  flutter: '>=3.29.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  nitro: ^0.9.3
+  plugin_platform_interface: ^2.0.2
+  web: ^1.1.0
+
+dev_dependencies:
+  test: ^1.25.8
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  build_runner: ^2.4.0
+  nitro_generator: ^0.9.3
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        pluginClass: NitroMediaPickerPlugin
+        package: dev.shreeman.nitro_media_picker
+        ffiPlugin: true
+      ios:
+        pluginClass: SwiftNitroMediaPickerPlugin
+        ffiPlugin: true
+      macos:
+        pluginClass: SwiftNitroMediaPickerPlugin
+        ffiPlugin: true
+      windows:
+        ffiPlugin: true
+      linux:
+        ffiPlugin: true
