@@ -17,7 +17,23 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
 
     // MARK: - Camera availability
 
-    public func isCameraAvailable() -> Bool {
+    public func capabilities() async throws -> NativeCapabilities {
+        return NativeCapabilities(
+            canPick: true,
+            canCapture: isCameraAvailable(),
+            supportsVideo: true,
+            supportsMultiSelect: true,
+            // PHPickerResult order is not guaranteed to be selection order.
+            supportsOrderedSelection: false,
+            supportsHeicOutput: true,
+            supportsPendingResult: false,
+            supportsExif: true
+        )
+    }
+
+    public func hasPendingRequest() -> Bool { false }
+
+    private func isCameraAvailable() -> Bool {
         if Thread.isMainThread {
             return UIImagePickerController.isSourceTypeAvailable(.camera)
         }
@@ -292,7 +308,7 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
 
     // MARK: - Pending result / cache
 
-    public func getPendingResult() async throws -> [PickedMedia] {
+    public func getPendingResult(timeoutMs: Int64) async throws -> [PickedMedia] {
         // The picker runs inside the app process on iOS, so there is never a
         // result left behind after an app restart.
         return []

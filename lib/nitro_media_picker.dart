@@ -7,16 +7,17 @@
 /// platform allows.
 ///
 /// ```dart
-/// final result = await pickMedia(
-///   PickMediaOptions(selectionLimit: 5, maxWidth: 2048, format: OutputFormat.jpeg),
-/// );
-/// if (!result.canceled) {
+/// final caps = await MediaPicker.instance.capabilities;
+/// if (caps.canPick) {
+///   final result = await pickMedia(const PickMediaOptions(
+///     selectionLimit: 5,
+///     processing: ImageProcessingOptions(maxWidth: 2048, format: OutputFormat.jpeg),
+///   ));
 ///   for (final asset in result.assets) {
-///     print('${asset.path} ${asset.width}x${asset.height}');
+///     print('${asset.path ?? asset.uri} ${asset.width}x${asset.height}');
 ///   }
 /// }
 /// ```
 library;
 
 export 'src/media_picker.dart';
-export 'src/models.dart';

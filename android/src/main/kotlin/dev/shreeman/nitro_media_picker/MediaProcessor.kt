@@ -113,6 +113,13 @@ internal object MediaProcessor {
         }
     }
 
+    /**
+     * Decoded-bitmap budget (ARGB_8888 = 4 bytes per pixel). 96 MB holds a
+     * 24-megapixel image; anything larger is sub-sampled while decoding so a
+     * 100+ MP source cannot OOM the app.
+     */
+    private val MAX_DECODED_PIXELS: Long = (96L * 1024L * 1024L) / 4L
+
     private fun err(code: String, message: String): IllegalStateException =
         IllegalStateException("$code: $message")
 
@@ -361,6 +368,13 @@ internal object MediaProcessor {
                 sample *= 2
             }
         }
+        // Hard memory budget: never decode more than MAX_DECODED_BYTES of
+        // ARGB_8888 pixels, even when the caller asked for no resize. If the
+        // budget forces extra sub-sampling the output is clamped to the
+        // decoded size below instead of being upscaled back.
+        while ((srcW / sample) * (srcH / sample) > MAX_DECODED_PIXELS) {
+            sample *= 2
+        }
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -378,9 +392,13 @@ internal object MediaProcessor {
                     oriented = rotated
                 }
             }
+            // Never upscale: if the memory budget forced extra sub-sampling
+            // the decoded bitmap is already smaller than the requested target.
+            val outTargetW = min(targetW.toLong(), oriented.width.toLong()).toInt().coerceAtLeast(1)
+            val outTargetH = min(targetH.toLong(), oriented.height.toLong()).toInt().coerceAtLeast(1)
             var scaledBitmap: Bitmap = oriented
-            if (oriented.width != targetW || oriented.height != targetH) {
-                val created = Bitmap.createScaledBitmap(oriented, targetW, targetH, true)
+            if (oriented.width != outTargetW || oriented.height != outTargetH) {
+                val created = Bitmap.createScaledBitmap(oriented, outTargetW, outTargetH, true)
                 if (created !== oriented) {
                     oriented.recycle()
                 }

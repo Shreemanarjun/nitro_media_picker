@@ -5,9 +5,11 @@ import 'dart:typed_data';
 import 'package:web/web.dart' as web;
 
 import 'models.dart';
+import 'platform.dart';
 
-/// Web implementation: HTML file/camera inputs plus browser-native decode,
-/// resize and encode (OffscreenCanvas). No WASM module is loaded.
+/// Creates the browser backend. Web needs no WASM module: file/camera inputs
+/// plus browser-native decode, resize and encode (OffscreenCanvas).
+MediaPickerPlatform createPlatform() => WebMediaPickerPlatform();
 
 final Set<String> _objectUrls = <String>{};
 int _counter = 0;
@@ -138,7 +140,7 @@ Future<({int width, int height, int durationMs})> _videoInfo(
 
 Future<web.Blob> _encodeImage(
   web.Blob source,
-  PickMediaOptions options,
+  ImageProcessingOptions options,
   String sourceMime,
 ) async {
   final url = web.URL.createObjectURL(source);
@@ -154,11 +156,13 @@ Future<web.Blob> _encodeImage(
           'Image has invalid dimensions');
     }
     var scale = 1.0;
-    if (options.maxWidth > 0 && srcW > options.maxWidth) {
-      scale = options.maxWidth / srcW;
+    final maxW = options.maxWidth;
+    final maxH = options.maxHeight;
+    if (maxW != null && srcW > maxW) {
+      scale = maxW / srcW;
     }
-    if (options.maxHeight > 0 && srcH > options.maxHeight) {
-      final hScale = options.maxHeight / srcH;
+    if (maxH != null && srcH > maxH) {
+      final hScale = maxH / srcH;
       if (hScale < scale) scale = hScale;
     }
     final targetW = (srcW * scale).round().clamp(1, srcW);
@@ -169,15 +173,16 @@ Future<web.Blob> _encodeImage(
         targetH == srcH;
     if (noReencode) return source;
 
-    String mime;
+    final String mime;
     switch (options.format) {
       case OutputFormat.jpeg:
         mime = 'image/jpeg';
       case OutputFormat.png:
         mime = 'image/png';
       case OutputFormat.heic:
-        // Browsers cannot encode HEIC; JPEG is the closest lossy format.
-        mime = 'image/jpeg';
+        // Unreachable: MediaPicker rejects HEIC on web before this point.
+        throw _err(MediaPickerErrorCode.unsupportedFormat,
+            'HEIC output is not supported on web');
       case OutputFormat.original:
         mime = const {'image/jpeg': 'image/jpeg', 'image/png': 'image/png'}
                 .containsKey(sourceMime)
@@ -207,7 +212,7 @@ Future<PickedAsset> _assetFromBlob(
   web.Blob blob, {
   required String fileName,
   required MediaKind kind,
-  required PickMediaOptions options,
+  required ImageProcessingOptions options,
   String? assetId,
 }) async {
   final declaredMime = blob.type.isEmpty
@@ -218,7 +223,6 @@ Future<PickedAsset> _assetFromBlob(
     final info = await _videoInfo(blob);
     final url = _registerUrl(blob);
     return PickedAsset(
-      path: url,
       uri: url,
       kind: MediaKind.video,
       mimeType: declaredMime,
@@ -234,43 +238,43 @@ Future<PickedAsset> _assetFromBlob(
               'ImageHeight': info.height,
             }
           : null,
+      readBytes: () => _bytesOf(blob),
     );
   }
 
   final before = await _imageSize(blob);
   final encoded = await _encodeImage(blob, options, declaredMime);
-  final after = options.format == OutputFormat.original &&
-          options.maxWidth == 0 &&
-          options.maxHeight == 0
-      ? before
-      : await _imageSize(encoded);
+  final passthrough = identical(encoded, blob);
+  final after = passthrough ? before : await _imageSize(encoded);
   final outMime = encoded.type.isEmpty
-      ? (options.format == OutputFormat.png ? 'image/png' : 'image/jpeg')
+      ? (options.format == OutputFormat.png
+          ? 'image/png'
+          : options.format == OutputFormat.original
+              ? declaredMime
+              : 'image/jpeg')
       : encoded.type;
   final extension = _extensionForMime(outMime);
-  final outName = options.format == OutputFormat.original &&
-          options.maxWidth == 0 &&
-          options.maxHeight == 0
+  final outName = passthrough
       ? fileName
       : 'mmp_${DateTime.now().millisecondsSinceEpoch}_${_counter += 1}.$extension';
   final url = _registerUrl(encoded);
   Map<String, dynamic>? exif;
   if (options.includeExif) {
-    // Browsers strip metadata from canvas-encoded output; the original EXIF
-    // stays available when the file is passed through untouched.
+    // Browsers strip metadata from canvas-encoded output, so read what the
+    // browser can from the source bytes (JPEG EXIF subset) and always report
+    // displayed dimensions.
     exif = <String, dynamic>{
       'ImageWidth': after.width,
       'ImageHeight': after.height,
     };
-    if (!identical(encoded, blob)) {
-      try {
-        final parsed = _parseJpegExif(await _bytesOf(blob));
-        if (parsed.isNotEmpty) exif = parsed;
-      } catch (_) {}
-    }
+    try {
+      final parsed = _parseJpegExif(await _bytesOf(blob));
+      if (parsed.isNotEmpty) exif.addAll(parsed);
+    } catch (_) {}
+    exif['ImageWidth'] = after.width;
+    exif['ImageHeight'] = after.height;
   }
   return PickedAsset(
-    path: url,
     uri: url,
     kind: MediaKind.image,
     mimeType: outMime,
@@ -281,6 +285,7 @@ Future<PickedAsset> _assetFromBlob(
     durationMs: 0,
     assetId: assetId,
     exif: exif,
+    readBytes: () => _bytesOf(encoded),
   );
 }
 
@@ -326,21 +331,6 @@ Future<List<web.File>> _showFileInput({
   return completer.future;
 }
 
-bool _busy = false;
-
-Future<T> _exclusive<T>(Future<T> Function() run) async {
-  if (_busy) {
-    throw _err(MediaPickerErrorCode.busy,
-        'A picker or camera from nitro_media_picker is already open');
-  }
-  _busy = true;
-  try {
-    return await run();
-  } finally {
-    _busy = false;
-  }
-}
-
 String _acceptFor(List<MediaKind> kinds) {
   final hasImage = kinds.contains(MediaKind.image);
   final hasVideo = kinds.contains(MediaKind.video);
@@ -348,102 +338,144 @@ String _acceptFor(List<MediaKind> kinds) {
   return hasVideo ? 'video/*' : 'image/*';
 }
 
-Future<PickResult> platformPickMedia(PickMediaOptions o) => _exclusive(() async {
-      final accept = _acceptFor(o.mediaKinds);
-      final files = await _showFileInput(
-        accept: accept,
-        multiple: o.selectionLimit != 1,
-      );
-      if (files.isEmpty) return const PickResult.canceled();
-      var selected = files;
-      if (o.selectionLimit > 0 && files.length > o.selectionLimit) {
-        selected = files.take(o.selectionLimit).toList();
-      }
-      final assets = <PickedAsset>[];
-      for (final file in selected) {
-        final mime = file.type.isEmpty ? _mimeForExtension(file.name.split('.').last) : file.type;
-        final kind = mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
-        if (kind == MediaKind.image && !o.mediaKinds.contains(MediaKind.image)) {
-          throw _err(MediaPickerErrorCode.unsupportedMedia,
-              'Picked item is not one of the requested media kinds');
-        }
-        if (kind == MediaKind.video && !o.mediaKinds.contains(MediaKind.video)) {
-          throw _err(MediaPickerErrorCode.unsupportedMedia,
-              'Picked item is not one of the requested media kinds');
-        }
-        assets.add(await _assetFromBlob(file, fileName: file.name, kind: kind, options: o));
-      }
-      return PickResult.picked(assets);
-    });
+class WebMediaPickerPlatform implements MediaPickerPlatform {
+  WebMediaPickerPlatform();
 
-Future<PickResult> platformCaptureMedia(CaptureMediaOptions o) =>
-    _exclusive(() async {
-      final accept = o.kind == MediaKind.video ? 'video/*' : 'image/*';
-      final files = await _showFileInput(
-        accept: accept,
-        multiple: false,
-        capture: o.camera == CameraDevice.front ? 'user' : 'environment',
-      );
-      if (files.isEmpty) return const PickResult.canceled();
-      final file = files.first;
-      final pick = PickMediaOptions(
-        mediaKinds: [o.kind],
-        maxWidth: o.maxWidth,
-        maxHeight: o.maxHeight,
-        quality: o.quality,
-        format: o.format,
-        includeExif: o.includeExif,
-      );
-      final asset = await _assetFromBlob(file,
-          fileName: file.name, kind: o.kind, options: pick);
-      return PickResult.picked([asset]);
-    });
-
-Future<PickResult?> platformGetPendingResult() async => null;
-
-bool platformIsCameraAvailable() => web.window.isSecureContext;
-
-Future<int> platformClearCache() async {
-  final urls = _objectUrls.toList();
-  for (final url in urls) {
-    try {
-      web.URL.revokeObjectURL(url);
-    } catch (_) {}
-  }
-  _objectUrls.clear();
-  return urls.length;
-}
-
-Future<PickedAsset> platformProcessFile(String path, PickMediaOptions o) async {
-  final response = await web.window.fetch(path.toJS).toDart;
-  if (!response.ok) {
-    throw _err(MediaPickerErrorCode.processingFailed,
-        'Could not fetch $path (${response.status})');
-  }
-  final blob = await response.blob().toDart;
-  final name = path.split('/').last;
-  final mime = blob.type.isEmpty ? _mimeForExtension(name.split('.').last) : blob.type;
-  final kind = mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
-  return _assetFromBlob(blob, fileName: name, kind: kind, options: o);
-}
-
-Future<PickedAsset> platformProcessEncodedImage(
-  Uint8List data,
-  String extension,
-  PickMediaOptions o,
-) async {
-  final mime = _mimeForExtension(extension);
-  final bytes = data.toJS;
-  final file = web.File(
-    [bytes].toJS,
-    'image.$extension',
-    web.FilePropertyBag(type: mime),
+  static const _capabilities = MediaPickerCapabilities(
+    platform: 'web',
+    canPick: true,
+    // `input[capture]` opens the camera on mobile browsers; on desktop it
+    // falls back to the file chooser, so capture is best-effort.
+    canCapture: true,
+    supportsVideo: true,
+    supportsMultiSelect: true,
+    supportsOrderedSelection: false,
+    // Browsers have no HEIC encoder (Safari can decode, not encode).
+    supportsHeicOutput: false,
+    supportsPendingResult: false,
+    // JPEG EXIF subset only; PNG/WebP carry no metadata through the canvas.
+    supportsExif: true,
   );
-  return _assetFromBlob(file, fileName: 'image.$extension', kind: MediaKind.image, options: o);
+
+  static bool _busy = false;
+
+  Future<T> _exclusive<T>(Future<T> Function() run) async {
+    if (_busy) {
+      throw _err(MediaPickerErrorCode.busy,
+          'A picker or camera from nitro_media_picker is already open');
+    }
+    _busy = true;
+    try {
+      return await run();
+    } finally {
+      _busy = false;
+    }
+  }
+
+  @override
+  Future<MediaPickerCapabilities> capabilities() async => _capabilities;
+
+  @override
+  Future<PickResult> pickMedia(PickMediaOptions options) =>
+      _exclusive(() async {
+        final accept = _acceptFor(options.mediaKinds);
+        final files = await _showFileInput(
+          accept: accept,
+          multiple: options.selectionLimit != 1,
+        );
+        if (files.isEmpty) return const PickResult.canceled();
+        var selected = files;
+        final limit = options.selectionLimit;
+        if (limit != null && files.length > limit) {
+          selected = files.take(limit).toList();
+        }
+        final assets = <PickedAsset>[];
+        for (final file in selected) {
+          final mime = file.type.isEmpty
+              ? _mimeForExtension(file.name.split('.').last)
+              : file.type;
+          final kind =
+              mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
+          if (!options.mediaKinds.contains(kind)) {
+            throw _err(MediaPickerErrorCode.unsupportedMedia,
+                'Picked item is not one of the requested media kinds');
+          }
+          assets.add(await _assetFromBlob(file,
+              fileName: file.name,
+              kind: kind,
+              options: options.processing));
+        }
+        return PickResult.picked(assets);
+      });
+
+  @override
+  Future<PickResult> captureMedia(CaptureMediaOptions options) =>
+      _exclusive(() async {
+        final accept = options.kind == MediaKind.video ? 'video/*' : 'image/*';
+        final files = await _showFileInput(
+          accept: accept,
+          multiple: false,
+          capture: options.camera == CameraDevice.front ? 'user' : 'environment',
+        );
+        if (files.isEmpty) return const PickResult.canceled();
+        final file = files.first;
+        final asset = await _assetFromBlob(file,
+            fileName: file.name,
+            kind: options.kind,
+            options: options.processing);
+        return PickResult.picked([asset]);
+      });
+
+  @override
+  bool get hasPendingPick => false;
+
+  @override
+  Future<PickResult?> takePendingResult(Duration timeout) async => null;
+
+  @override
+  Future<int> clearCache() async {
+    final urls = _objectUrls.toList();
+    for (final url in urls) {
+      try {
+        web.URL.revokeObjectURL(url);
+      } catch (_) {}
+    }
+    _objectUrls.clear();
+    return urls.length;
+  }
+
+  @override
+  Future<PickedAsset> processFile(
+      String path, ImageProcessingOptions options) async {
+    throw _err(
+      MediaPickerErrorCode.unsupportedOperation,
+      'processFile needs a filesystem, which the browser does not expose. '
+      'Use processBytes with the file bytes instead.',
+    );
+  }
+
+  @override
+  Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    ImageProcessingOptions options,
+  ) async {
+    final mime = _mimeForExtension(fileExtension);
+    final bytes = data.toJS;
+    final file = web.File(
+      [bytes].toJS,
+      'image.$fileExtension',
+      web.FilePropertyBag(type: mime),
+    );
+    return _assetFromBlob(file,
+        fileName: 'image.$fileExtension',
+        kind: MediaKind.image,
+        options: options);
+  }
 }
 
 /// Minimal JPEG EXIF reader for the web backend: returns a JSON-friendly map
-/// of the common tags (Make, Model, Orientation, timestamps, GPS) when found.
+/// of the common tags (Make, Model, Orientation, timestamps) when found.
 Map<String, dynamic> _parseJpegExif(Uint8List bytes) {
   if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return const {};
   var offset = 2;
@@ -521,7 +553,8 @@ Map<String, dynamic> _readTiff(Uint8List b, int tiff) {
     final tag = u16(e);
     final type = u16(e + 2);
     final n = u32(e + 4);
-    final valueOff = (type == 2 && n > 4) || (type == 7) ? tiff + u32(e + 8) : e + 8;
+    final valueOff =
+        (type == 2 && n > 4) || (type == 7) ? tiff + u32(e + 8) : e + 8;
     final name = names[tag];
     if (name == null) continue;
     if (type == 2) {

@@ -482,7 +482,11 @@ class NitroMediaPickerImpl final : public HybridNitroMediaPicker {
 public:
     NitroMediaPickerImpl() = default;
 
-    bool isCameraAvailable() override { return false; }
+    void capabilities(NitroError*, int64_t dartPort) override {
+        mmp::postCapabilities(dartPort, mmp::makeCapabilities(false, true));
+    }
+
+    bool hasPendingRequest() override { return false; }
 
     void pickMedia(NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
@@ -519,7 +523,7 @@ public:
         mmp::postNull(dartPort);
     }
 
-    void getPendingResult(NitroError*, int64_t dartPort) override {
+    void getPendingResult(int64_t, NitroError*, int64_t dartPort) override {
         mmp::postPickedList(dartPort, {});
     }
 

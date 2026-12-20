@@ -14,10 +14,37 @@ enum NativeOutputFormat { original, jpeg, png, heic }
 @HybridEnum()
 enum NativeCameraDevice { back, front }
 
+/// Flat capability record. Every native backend reports the truth about
+/// itself so the Dart layer never guesses from the platform name.
+@HybridRecord()
+class NativeCapabilities {
+  final bool canPick;
+  final bool canCapture;
+  final bool supportsVideo;
+  final bool supportsMultiSelect;
+  final bool supportsOrderedSelection;
+  final bool supportsHeicOutput;
+  final bool supportsPendingResult;
+  final bool supportsExif;
+
+  const NativeCapabilities({
+    required this.canPick,
+    required this.canCapture,
+    required this.supportsVideo,
+    required this.supportsMultiSelect,
+    required this.supportsOrderedSelection,
+    required this.supportsHeicOutput,
+    required this.supportsPendingResult,
+    required this.supportsExif,
+  });
+}
+
 /// Flat options record understood by every native backend.
 ///
 /// [allowImages]/[allowVideos] encode the requested media kinds as booleans so
-/// the record holds only primitive scalars and one enum.
+/// the record holds only primitive scalars and one enum. `0` means "no limit"
+/// for [selectionLimit], [maxWidth], [maxHeight] and [maxDurationSeconds];
+/// the Dart layer translates `null` into `0`.
 @HybridRecord()
 class NativePickerOptions {
   final bool allowImages;
@@ -109,11 +136,12 @@ class PickedMedia {
 abstract class NitroMediaPicker extends HybridObject {
   static final NitroMediaPicker instance = _NitroMediaPickerImpl();
 
-  /// Whether the device has a camera the host OS can capture with.
-  bool isCameraAvailable();
+  /// What this platform can actually do. Cheap: the record holds eight bools.
+  @nitroNativeAsync
+  Future<NativeCapabilities> capabilities();
 
-  /// Opens the system photo picker. Completes with an empty list when the
-  /// user cancels. Throws `E_CODE: message` on failure.
+  /// Opens the system photo picker. Completes with an empty list when the user
+  /// cancels. Throws `E_CODE: message` on failure.
   @nitroNativeAsync
   Future<List<PickedMedia>> pickMedia(NativePickerOptions options);
 
@@ -121,10 +149,16 @@ abstract class NitroMediaPicker extends HybridObject {
   @nitroNativeAsync
   Future<List<PickedMedia>> captureMedia(NativeCaptureOptions options);
 
-  /// Android only: a pick/capture whose result survived process death or is
-  /// still waiting in the background. Empty when there is none.
+  /// Android only: whether a pick/capture is still open or a result is waiting
+  /// after the app process was killed. Synchronous and non-blocking.
+  bool hasPendingRequest();
+
+  /// Android only: a pick/capture whose result survived process death.
+  ///
+  /// [timeoutMs] of 0 returns immediately. A positive value waits up to that
+  /// long for an in-flight result. Empty when there is nothing to return.
   @nitroNativeAsync
-  Future<List<PickedMedia>> getPendingResult();
+  Future<List<PickedMedia>> getPendingResult(int timeoutMs);
 
   /// Deletes every file this package wrote to the cache folder and returns the
   /// number of files removed.

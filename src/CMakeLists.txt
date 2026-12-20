@@ -26,7 +26,7 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/native/nitro_libcxx.cmake" OPTIONAL)
 
 set(NITRO_NATIVE "${CMAKE_CURRENT_SOURCE_DIR}/native")
-# NITRO_LINK_SPEC_CHECKSUM 0ff545b3593a6722
+# NITRO_LINK_SPEC_CHECKSUM 1e76afb6a4a519b7
 set(GENERATED_CPP "${CMAKE_CURRENT_SOURCE_DIR}/../lib/src/generated/cpp")
 
 add_library(nitro_media_picker SHARED

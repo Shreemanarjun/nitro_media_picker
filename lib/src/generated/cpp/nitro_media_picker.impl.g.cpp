@@ -42,10 +42,13 @@ public:
 
     // ── Methods ──────────────────────────────────────────────────────────────
 
-    bool isCameraAvailable() override {
-        // TODO: implement isCameraAvailable
-        throw std::runtime_error("Not implemented: isCameraAvailable");
-        // return false;
+    void capabilities(NitroError* _nitro_err, int64_t dartPort) override {
+        // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
+        // TODO: post result via Dart_PostCObject_DL(dartPort, ...)
+        // Nullable result? Post EITHER Dart_CObject_kNull OR kInt64 with
+        // value 0 — both decode to Dart null. Non-nullable results must
+        // always post a real encoded value.
+        throw std::runtime_error("Not implemented: capabilities");
     }
 
     void pickMedia(NitroCppBuffer options, NitroError* _nitro_err, int64_t dartPort) override {
@@ -66,7 +69,13 @@ public:
         throw std::runtime_error("Not implemented: captureMedia");
     }
 
-    void getPendingResult(NitroError* _nitro_err, int64_t dartPort) override {
+    bool hasPendingRequest() override {
+        // TODO: implement hasPendingRequest
+        throw std::runtime_error("Not implemented: hasPendingRequest");
+        // return false;
+    }
+
+    void getPendingResult(int64_t timeoutMs, NitroError* _nitro_err, int64_t dartPort) override {
         // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
         // TODO: post result via Dart_PostCObject_DL(dartPort, ...)
         // Nullable result? Post EITHER Dart_CObject_kNull OR kInt64 with

@@ -29,7 +29,8 @@ class MediaPickerPage extends StatefulWidget {
 
 class _MediaPickerPageState extends State<MediaPickerPage> {
   List<PickedAsset> _assets = const [];
-  String _status = 'Pick photos or videos, or capture them with the camera.';
+  MediaPickerCapabilities? _caps;
+  String _status = 'Reading platform capabilities...';
   bool _busy = false;
 
   Future<void> _run(String label, Future<PickResult?> Function() action) async {
@@ -48,6 +49,9 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
           _status = '$label: ${result.assets.length} item(s)';
         });
       }
+    } on MediaPickerException catch (e) {
+      if (!mounted) return;
+      setState(() => _status = '$label failed: ${e.code} — ${e.message}');
     } catch (e) {
       if (!mounted) return;
       setState(() => _status = '$label failed: $e');
@@ -56,22 +60,51 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
     }
   }
 
+  Future<void> _clearCache() async {
+    final n = await clearCache();
+    if (!mounted) return;
+    setState(() {
+      _assets = const [];
+      _status = 'Cleared $n cached file(s)';
+    });
+  }
+
   @override
   void initState() {
     super.initState();
-    // Android can finish a pick after the process was restarted; collect it.
-    getPendingResult().then((result) {
-      if (result != null && result.hasResult && mounted) {
+    _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    try {
+      final caps = await MediaPicker.instance.capabilities;
+      if (!mounted) return;
+      setState(() {
+        _caps = caps;
+        _status = '${caps.platform}: pick=${caps.canPick} '
+            'capture=${caps.canCapture} heic=${caps.supportsHeicOutput} '
+            'pending=${caps.supportsPendingResult}';
+      });
+      // Android can finish a pick after the process was restarted; collect it.
+      final pending = await getPendingResult();
+      if (pending != null && pending.hasResult && mounted) {
         setState(() {
-          _assets = result.assets;
-          _status = 'Recovered ${result.assets.length} pending item(s)';
+          _assets = pending.assets;
+          _status = 'Recovered ${pending.assets.length} pending item(s)';
         });
       }
-    }).catchError((_) {});
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Capabilities failed: $e');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final caps = _caps;
+    final canPick = !_busy && (caps?.canPick ?? false);
+    final canCapture = !_busy && (caps?.canCapture ?? false);
+    final canVideo = canCapture && (caps?.supportsVideo ?? false);
+    final canHeic = caps?.supportsHeicOutput ?? false;
     return Scaffold(
       appBar: AppBar(title: const Text('nitro_media_picker')),
       body: Padding(
@@ -79,90 +112,100 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(_status, style: Theme.of(context).textTheme.titleMedium),
+            SelectableText(_status,
+                style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
                 FilledButton(
-                  onPressed: _busy
+                  onPressed: !canPick
                       ? null
                       : () => _run(
-                            'Pick image',
+                            'Pick photo',
                             () => pickMedia(
                               const PickMediaOptions(
-                                maxWidth: 1600,
-                                maxHeight: 1600,
-                                quality: 0.85,
+                                processing: ImageProcessingOptions(
+                                  maxWidth: 1600,
+                                  maxHeight: 1600,
+                                  quality: 0.85,
+                                ),
                               ),
                             ),
                           ),
                   child: const Text('Pick photo'),
                 ),
                 FilledButton(
-                  onPressed: _busy
+                  onPressed: !canPick
                       ? null
                       : () => _run(
-                            'Pick mixed',
+                            'Pick media',
                             () => pickMedia(
                               const PickMediaOptions(
                                 mediaKinds: [MediaKind.image, MediaKind.video],
                                 selectionLimit: 5,
-                                orderedSelection: true,
+                                processing: ImageProcessingOptions(
+                                  maxWidth: 2048,
+                                  format: OutputFormat.jpeg,
+                                ),
                               ),
                             ),
                           ),
-                  child: const Text('Pick media'),
+                  child: const Text('Pick media (up to 5)'),
+                ),
+                if (canHeic)
+                  FilledButton(
+                    onPressed: !canPick
+                        ? null
+                        : () => _run(
+                              'Pick HEIC',
+                              () => pickMedia(
+                                const PickMediaOptions(
+                                  processing: ImageProcessingOptions(
+                                    maxWidth: 2048,
+                                    format: OutputFormat.heic,
+                                  ),
+                                ),
+                              ),
+                            ),
+                    child: const Text('Pick photo as HEIC'),
+                  ),
+                OutlinedButton(
+                  onPressed: !_busy ? _clearCache : null,
+                  child: const Text('Clear cache'),
                 ),
                 OutlinedButton(
-                  onPressed: _busy || !isCameraAvailable()
-                      ? null
-                      : () => _run(
-                            'Capture photo',
+                  onPressed: canCapture
+                      ? () => _run(
+                            'Take photo',
                             () => captureMedia(
                               const CaptureMediaOptions(
-                                maxWidth: 1600,
-                                maxHeight: 1600,
+                                processing: ImageProcessingOptions(
+                                  maxWidth: 1600,
+                                  maxHeight: 1600,
+                                ),
                               ),
                             ),
-                          ),
-                  child: const Text('Take photo'),
+                          )
+                      : null,
+                  child: Text(caps == null
+                      ? 'Take photo'
+                      : 'Take photo${caps.canCapture ? '' : ' (unsupported)'}'),
                 ),
                 OutlinedButton(
-                  onPressed: _busy || !isCameraAvailable()
-                      ? null
-                      : () => _run(
-                            'Capture video',
+                  onPressed: canVideo
+                      ? () => _run(
+                            'Record video',
                             () => captureMedia(
                               const CaptureMediaOptions(
                                 kind: MediaKind.video,
-                                maxDuration: 15,
+                                maxDuration: Duration(seconds: 15),
                               ),
                             ),
-                          ),
+                          )
+                      : null,
                   child: const Text('Record video'),
-                ),
-                OutlinedButton(
-                  onPressed: _busy
-                      ? null
-                      : () => _run('Clear cache', () async {
-                            final n = await clearCache();
-                            return PickResult.picked([
-                              PickedAsset(
-                                path: '',
-                                uri: '',
-                                kind: MediaKind.image,
-                                mimeType: '',
-                                width: 0,
-                                height: 0,
-                                fileSize: n,
-                                fileName: 'removed $n file(s)',
-                                durationMs: 0,
-                              ),
-                            ]);
-                          }),
-                  child: const Text('Clear cache'),
                 ),
               ],
             ),
@@ -182,8 +225,10 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
                     title: Text(a.fileName),
                     subtitle: Text(
                       '${a.kind.name} · ${a.width}x${a.height} · '
+                      '${a.mimeType} · '
                       '${(a.fileSize / 1024).toStringAsFixed(1)} KB'
-                      '${a.durationMs > 0 ? ' · ${a.duration.inSeconds}s' : ''}\n${a.path}',
+                      '${a.durationMs > 0 ? ' · ${a.duration.inSeconds}s' : ''}\n'
+                      '${a.path ?? a.uri}',
                     ),
                     isThreeLine: true,
                   );

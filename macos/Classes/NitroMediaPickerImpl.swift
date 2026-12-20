@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import UniformTypeIdentifiers
 import AVFoundation
 import ImageIO
 
@@ -12,9 +13,25 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
     private let busy = MPBusyLock()
     private var activeCamera: MacCameraController?
 
-    // MARK: - Camera availability
+    // MARK: - Capabilities
 
-    public func isCameraAvailable() -> Bool {
+    public func capabilities() async throws -> NativeCapabilities {
+        return NativeCapabilities(
+            canPick: true,
+            canCapture: isCameraAvailable(),
+            supportsVideo: true,
+            supportsMultiSelect: true,
+            // NSOpenPanel returns URLs in display order, not click order.
+            supportsOrderedSelection: false,
+            supportsHeicOutput: true,
+            supportsPendingResult: false,
+            supportsExif: true
+        )
+    }
+
+    public func hasPendingRequest() -> Bool { false }
+
+    private func isCameraAvailable() -> Bool {
         return AVCaptureDevice.default(for: .video) != nil
     }
 
@@ -41,7 +58,11 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
                 if options.allowVideos {
                     types.append(contentsOf: ["mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp"])
                 }
-                panel.allowedFileTypes = types
+                if #available(macOS 11.0, *) {
+                    panel.allowedContentTypes = types.compactMap { UTType(filenameExtension: $0) }
+                } else {
+                    panel.allowedFileTypes = types
+                }
                 panel.allowsOtherFileTypes = false
                 panel.title = options.allowVideos && !options.allowImages ? "Choose a video" :
                     (options.allowImages && !options.allowVideos ? "Choose a photo" : "Choose media")
@@ -144,7 +165,7 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
 
     // MARK: - Pending result / cache
 
-    public func getPendingResult() async throws -> [PickedMedia] {
+    public func getPendingResult(timeoutMs: Int64) async throws -> [PickedMedia] {
         return []
     }
 

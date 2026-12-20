@@ -298,10 +298,25 @@ internal object PickerCoordinator {
         }
     }
 
-    suspend fun getPendingResult(): List<PickedMedia> {
+    /**
+     * Non-blocking check used by getPendingResult() to tell "no pending pick"
+     * apart from "a pick was canceled" (both have no media).
+     */
+    fun hasPendingRequest(): Boolean {
+        synchronized(lock) { if (pendingResultWaiter != null) return true }
+        if (readPendingRequest() != null) return true
+        return try {
+            prefs().getString(KEY_RESULT, null) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun getPendingResult(timeoutMs: Long): List<PickedMedia> {
         synchronized(lock) { takePendingResultLocked() }?.let { return it }
         if (readPendingRequest() == null) return emptyList()
-        val result = withTimeoutOrNull(120_000L) {
+        if (timeoutMs <= 0L) return emptyList()
+        val result = withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 var immediate: List<PickedMedia>? = null
                 synchronized(lock) {

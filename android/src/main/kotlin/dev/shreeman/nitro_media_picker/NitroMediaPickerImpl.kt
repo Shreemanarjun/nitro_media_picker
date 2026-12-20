@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.content.FileProvider
 import nitro.nitro_media_picker_module.HybridNitroMediaPickerSpec
 import nitro.nitro_media_picker_module.NativeCameraDevice
+import nitro.nitro_media_picker_module.NativeCapabilities
 import nitro.nitro_media_picker_module.NativeCaptureOptions
 import nitro.nitro_media_picker_module.NativeMediaKind
 import nitro.nitro_media_picker_module.NativePickerOptions
@@ -31,7 +32,21 @@ import kotlin.math.min
  */
 class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
 
-    override fun isCameraAvailable(): Boolean {
+    override suspend fun capabilities(): NativeCapabilities = NativeCapabilities(
+        canPick = true,
+        canCapture = isCameraAvailable(),
+        supportsVideo = true,
+        supportsMultiSelect = true,
+        // The system picker returns items in selection order on Android 13+,
+        // but the SAF fallback does not, so do not promise it.
+        supportsOrderedSelection = false,
+        // BitmapFactory/ImageDecoder can only emit JPEG, PNG or WEBP.
+        supportsHeicOutput = false,
+        supportsPendingResult = true,
+        supportsExif = true,
+    )
+
+    private fun isCameraAvailable(): Boolean {
         val context = PickerCoordinator.contextOrNull() ?: return false
         val hasCamera = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
         val hasCameraApp = Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null
@@ -111,8 +126,10 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         }
     }
 
-    override suspend fun getPendingResult(): List<PickedMedia> {
-        return PickerCoordinator.getPendingResult()
+    override fun hasPendingRequest(): Boolean = PickerCoordinator.hasPendingRequest()
+
+    override suspend fun getPendingResult(timeoutMs: Long): List<PickedMedia> {
+        return PickerCoordinator.getPendingResult(timeoutMs)
     }
 
     override suspend fun clearCache(): Long {

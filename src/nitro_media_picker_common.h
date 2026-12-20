@@ -104,6 +104,25 @@ inline void postPicked(int64_t port, const PickedMedia& media) {
     postRecord(port, w);
 }
 
+inline NativeCapabilities makeCapabilities(bool canCapture, bool supportsExif) {
+    NativeCapabilities c;
+    c.canPick = true;
+    c.canCapture = canCapture;
+    c.supportsVideo = true;
+    c.supportsMultiSelect = true;
+    c.supportsOrderedSelection = false;
+    c.supportsHeicOutput = false;
+    c.supportsPendingResult = false;
+    c.supportsExif = supportsExif;
+    return c;
+}
+
+inline void postCapabilities(int64_t port, const NativeCapabilities& caps) {
+    NitroRecordWriter w;
+    caps.encodeInto(w);
+    postRecord(port, w);
+}
+
 inline void postPickedList(int64_t port, const std::vector<PickedMedia>& items) {
     std::vector<std::vector<uint8_t>> blobs;
     blobs.reserve(items.size());

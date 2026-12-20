@@ -1,10 +1,15 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:nitro/nitro.dart' show HybridException;
 
 import 'models.dart';
 import 'nitro_media_picker.native.dart';
+import 'platform.dart';
+
+/// Creates the Nitro FFI backend. Used on Android, iOS, macOS, Windows, Linux.
+MediaPickerPlatform createPlatform() => NativeMediaPickerPlatform();
 
 NativeMediaKind _kind(MediaKind k) =>
     k == MediaKind.video ? NativeMediaKind.video : NativeMediaKind.image;
@@ -19,29 +24,47 @@ NativeOutputFormat _format(OutputFormat f) => switch (f) {
 NativeCameraDevice _camera(CameraDevice c) =>
     c == CameraDevice.front ? NativeCameraDevice.front : NativeCameraDevice.back;
 
-NativePickerOptions _pickerOptions(PickMediaOptions o) => NativePickerOptions(
-      allowImages: o.mediaKinds.contains(MediaKind.image),
-      allowVideos: o.mediaKinds.contains(MediaKind.video),
-      selectionLimit: o.selectionLimit,
-      orderedSelection: o.orderedSelection,
-      maxWidth: o.maxWidth,
-      maxHeight: o.maxHeight,
-      quality: o.quality,
-      format: _format(o.format),
-      includeExif: o.includeExif,
+NativePickerOptions _pickerOptions(PickMediaOptions o) {
+  final p = o.processing;
+  return NativePickerOptions(
+    allowImages: o.allowsImages,
+    allowVideos: o.allowsVideos,
+    selectionLimit: o.selectionLimit ?? 0,
+    orderedSelection: o.orderedSelection,
+    maxWidth: p.maxWidth ?? 0,
+    maxHeight: p.maxHeight ?? 0,
+    quality: p.quality,
+    format: _format(p.format),
+    includeExif: p.includeExif,
+  );
+}
+
+NativePickerOptions _processingOptions(ImageProcessingOptions p, MediaKind kind) =>
+    NativePickerOptions(
+      allowImages: kind == MediaKind.image,
+      allowVideos: kind == MediaKind.video,
+      selectionLimit: 1,
+      orderedSelection: false,
+      maxWidth: p.maxWidth ?? 0,
+      maxHeight: p.maxHeight ?? 0,
+      quality: p.quality,
+      format: _format(p.format),
+      includeExif: p.includeExif,
     );
 
-NativeCaptureOptions _captureOptions(CaptureMediaOptions o) =>
-    NativeCaptureOptions(
-      kind: _kind(o.kind),
-      camera: _camera(o.camera),
-      maxDurationSeconds: o.maxDuration,
-      maxWidth: o.maxWidth,
-      maxHeight: o.maxHeight,
-      quality: o.quality,
-      format: _format(o.format),
-      includeExif: o.includeExif,
-    );
+NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
+  final p = o.processing;
+  return NativeCaptureOptions(
+    kind: _kind(o.kind),
+    camera: _camera(o.camera),
+    maxDurationSeconds: o.maxDuration?.inSeconds ?? 0,
+    maxWidth: p.maxWidth ?? 0,
+    maxHeight: p.maxHeight ?? 0,
+    quality: p.quality,
+    format: _format(p.format),
+    includeExif: p.includeExif,
+  );
+}
 
 MediaKind _publicKind(NativeMediaKind k) =>
     k == NativeMediaKind.video ? MediaKind.video : MediaKind.image;
@@ -84,8 +107,9 @@ PickedAsset _asset(PickedMedia m) {
       // Malformed metadata is never fatal for a pick.
     }
   }
+  final file = m.path.isEmpty ? null : File(m.path);
   return PickedAsset(
-    path: m.path,
+    path: file?.path,
     uri: m.uri,
     kind: _publicKind(m.kind),
     mimeType: m.mimeType,
@@ -96,8 +120,13 @@ PickedAsset _asset(PickedMedia m) {
     durationMs: m.durationMs,
     assetId: m.assetId.isEmpty ? null : m.assetId,
     exif: exif,
+    readBytes: file?.readAsBytes,
   );
 }
+
+PickResult _result(List<PickedMedia> media) => media.isEmpty
+    ? const PickResult.canceled()
+    : PickResult.picked(media.map(_asset).toList(growable: false));
 
 Future<T> _guard<T>(Future<T> Function() run) async {
   try {
@@ -107,55 +136,85 @@ Future<T> _guard<T>(Future<T> Function() run) async {
   }
 }
 
-Future<PickResult> platformPickMedia(PickMediaOptions options) => _guard(() async {
-      final result =
-          await NitroMediaPicker.instance.pickMedia(_pickerOptions(options));
-      if (result.isEmpty) return const PickResult.canceled();
-      return PickResult.picked(result.map(_asset).toList(growable: false));
-    });
+class NativeMediaPickerPlatform implements MediaPickerPlatform {
+  const NativeMediaPickerPlatform();
 
-Future<PickResult> platformCaptureMedia(CaptureMediaOptions options) =>
-    _guard(() async {
-      final result = await NitroMediaPicker.instance
-          .captureMedia(_captureOptions(options));
-      if (result.isEmpty) return const PickResult.canceled();
-      return PickResult.picked(result.map(_asset).toList(growable: false));
-    });
+  @override
+  Future<MediaPickerCapabilities> capabilities() => _guard(() async {
+        final c = await NitroMediaPicker.instance.capabilities();
+        return MediaPickerCapabilities(
+          platform: Platform.operatingSystem,
+          canPick: c.canPick,
+          canCapture: c.canCapture,
+          supportsVideo: c.supportsVideo,
+          supportsMultiSelect: c.supportsMultiSelect,
+          supportsOrderedSelection: c.supportsOrderedSelection,
+          supportsHeicOutput: c.supportsHeicOutput,
+          supportsPendingResult: c.supportsPendingResult,
+          supportsExif: c.supportsExif,
+        );
+      });
 
-Future<PickResult?> platformGetPendingResult() => _guard(() async {
-      final result = await NitroMediaPicker.instance.getPendingResult();
-      if (result.isEmpty) return null;
-      return PickResult.picked(result.map(_asset).toList(growable: false));
-    });
+  @override
+  Future<PickResult> pickMedia(PickMediaOptions options) => _guard(() async {
+        final result =
+            await NitroMediaPicker.instance.pickMedia(_pickerOptions(options));
+        return _result(result);
+      });
 
-bool platformIsCameraAvailable() {
-  try {
-    return NitroMediaPicker.instance.isCameraAvailable();
-  } catch (_) {
-    return false;
+  @override
+  Future<PickResult> captureMedia(CaptureMediaOptions options) =>
+      _guard(() async {
+        final result = await NitroMediaPicker.instance
+            .captureMedia(_captureOptions(options));
+        return _result(result);
+      });
+
+  @override
+  bool get hasPendingPick {
+    try {
+      return NitroMediaPicker.instance.hasPendingRequest();
+    } catch (_) {
+      return false;
+    }
   }
+
+  @override
+  Future<PickResult?> takePendingResult(Duration timeout) => _guard(() async {
+        final media = await NitroMediaPicker.instance
+            .getPendingResult(timeout.inMilliseconds);
+        if (media.isNotEmpty) return _result(media);
+        // Nothing came back. If the request is still persisted the picker is
+        // open (timeout expired); otherwise the user canceled it.
+        return hasPendingPick ? null : const PickResult.canceled();
+      });
+
+  @override
+  Future<int> clearCache() =>
+      _guard(() => NitroMediaPicker.instance.clearCache());
+
+  @override
+  Future<PickedAsset> processFile(String path, ImageProcessingOptions options) =>
+      _guard(() async {
+        final asset = await NitroMediaPicker.instance.processFile(
+          path,
+          _processingOptions(options, MediaKind.image),
+        );
+        return _asset(asset);
+      });
+
+  @override
+  Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    ImageProcessingOptions options,
+  ) =>
+      _guard(() async {
+        final asset = await NitroMediaPicker.instance.processEncodedImage(
+          data,
+          fileExtension,
+          _processingOptions(options, MediaKind.image),
+        );
+        return _asset(asset);
+      });
 }
-
-Future<int> platformClearCache() =>
-    _guard(() => NitroMediaPicker.instance.clearCache());
-
-Future<PickedAsset> platformProcessFile(String path, PickMediaOptions options) =>
-    _guard(() async {
-      final asset = await NitroMediaPicker.instance
-          .processFile(path, _pickerOptions(options));
-      return _asset(asset);
-    });
-
-Future<PickedAsset> platformProcessEncodedImage(
-  Uint8List data,
-  String fileExtension,
-  PickMediaOptions options,
-) =>
-    _guard(() async {
-      final asset = await NitroMediaPicker.instance.processEncodedImage(
-        data,
-        fileExtension,
-        _pickerOptions(options),
-      );
-      return _asset(asset);
-    });
