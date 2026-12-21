@@ -325,15 +325,24 @@ want to keep.
 ```bash
 flutter analyze
 flutter test test/models_test.dart
-cd example && flutter test integration_test/media_picker_test.dart -d macos
+flutter pub run test -p chrome test/web_backend_test.dart
+flutter pub run test -p chrome -c dart2wasm test/web_backend_test.dart
+
+# Native integration tests (same suite on macOS, iOS simulator and Android):
+cd example
+flutter test integration_test/media_picker_test.dart -d macos
+flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
+flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
 The unit suite covers option validation, value semantics and the `MediaPicker`
 facade against a fake `MediaPickerPlatform` (capability gating, HEIC rejection,
-pending-result states, error mapping). The macOS integration suite exercises
-resizing/re-encoding, HEIC output, passthrough copy, EXIF handling,
-`processBytes`, `processFile`, `clearCache`, validation and error paths through
-the real Nitro FFI bridge.
+pending-result states, error mapping). The browser suite runs the real web
+backend (`OffscreenCanvas`, blob URLs, JPEG EXIF parser) in Chrome under both
+dart2js and dart2wasm. The native integration suite (11 tests) exercises
+resizing/re-encoding, capability-checked HEIC output, passthrough copy, EXIF
+handling, `processBytes`, `processFile`, `clearCache`, validation and error
+paths through the real Nitro FFI bridge on macOS, iOS and Android.
 
 ## License
 
