@@ -1,5 +1,5 @@
 name: nitro_media_picker_example
-description: "Demonstrates how to use the nitro_media_picker plugin."
+description: "Example app for nitro_media_picker: pick and capture media on every platform."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev

@@ -1,6 +1,8 @@
 # nitro_media_picker
 
+[![pub version](https://img.shields.io/pub/v/nitro_media_picker.svg)](https://pub.dev/packages/nitro_media_picker)
 [![Platform](https://img.shields.io/badge/platform-android%20%7C%20ios%20%7C%20macos%20%7C%20windows%20%7C%20linux%20%7C%20web-blue)](https://pub.dev/packages/nitro_media_picker)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A high-performance Flutter media picker built on the
 [Nitrogen SDK](https://github.com/Shreemanarjun/nitro_ecosystem) (`nitro` FFI
@@ -459,6 +461,15 @@ macOS/iOS/Android integration suites, Windows and Linux builds, and a pub.dev
 dry run. Publishing is manual: bump `pubspec.yaml` and `CHANGELOG.md`, verify
 the dry run, then run `flutter pub publish --force`.
 
+## Links
+
+- [pub.dev](https://pub.dev/packages/nitro_media_picker)
+- [GitHub repository](https://github.com/Shreemanarjun/nitro_media_picker)
+- [Issue tracker](https://github.com/Shreemanarjun/nitro_media_picker/issues)
+- [Nitrogen SDK](https://github.com/Shreemanarjun/nitro_ecosystem)
+- [Support development](https://buymeacoffee.com/shreemanarjun)
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
+Copyright (c) 2026 Shreeman Arjun Sahu.

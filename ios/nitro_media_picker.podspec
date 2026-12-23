@@ -5,14 +5,15 @@
 Pod::Spec.new do |s|
   s.name             = 'nitro_media_picker'
   s.version          = '1.0.0'
-  s.summary          = 'High-performance native media picker for Flutter.'
+  s.summary          = 'High-performance all-platform media picker for Flutter.'
   s.description      = <<-DESC
-Native system media picker and camera capture for Flutter, with optional
-resizing, re-encoding and EXIF handling.
+Native system media picker and camera capture for Flutter over Nitro FFI,
+with optional resizing, re-encoding, EXIF handling, video trimming and
+thumbnails.
                        DESC
   s.homepage         = 'https://github.com/Shreemanarjun/nitro_media_picker'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { 'Shreemanarjun' => 'Shreemanarjunsahu@gmail.com' }
+  s.author           = { 'Shreeman Arjun Sahu' => 'Shreemanarjunsahu@gmail.com' }
 
   # This will ensure the source files in Classes/ are included in the native
   # builds of apps using this FFI plugin. Podspec does not support relative

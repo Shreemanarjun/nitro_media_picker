@@ -1,17 +1,30 @@
 # nitro_media_picker_example
 
-Demonstrates how to use the nitro_media_picker plugin.
+Demonstrates [nitro_media_picker](https://pub.dev/packages/nitro_media_picker)
+on Android, iOS, macOS, Windows, Linux and Web: pick photos/videos with the
+system picker, capture with the camera, show platform capabilities, prune or
+clear the cache, and recover a pending result after Android process death.
 
-## Getting Started
+## Run
 
-This project is a starting point for a Flutter application.
+```bash
+flutter pub get
+flutter run
+```
 
-A few resources to get you started if this is your first Flutter project:
+## Tests
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+```bash
+flutter test integration_test/media_picker_test.dart -d macos
+flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
+flutter test integration_test/media_picker_test.dart -d emulator-5554
+../tool/android_process_death_test.sh emulator-5554
+```
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+The example includes `assets/test_clip.mp4` (video trimming/thumbnail tests)
+and `assets/large_6000x5000.jpg` (Android 96 MB decoded-bitmap budget test).
+
+## Links
+
+- [Plugin repository](https://github.com/Shreemanarjun/nitro_media_picker)
+- [Report an issue](https://github.com/Shreemanarjun/nitro_media_picker/issues)
