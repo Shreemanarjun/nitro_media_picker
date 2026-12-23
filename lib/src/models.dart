@@ -812,8 +812,8 @@ class PickedAsset {
     return fileName.substring(dot + 1).toLowerCase();
   }
 
-  /// Reads the asset bytes. Native platforms read the cache file. Web fetches
-  /// [uri].
+  /// Reads the asset bytes. Native platforms read the cache file. Web reads
+  /// the stored blob bytes.
   Future<Uint8List> readBytes() async {
     final reader = _readBytes;
     if (reader == null) {

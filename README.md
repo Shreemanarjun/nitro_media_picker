@@ -26,10 +26,10 @@
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^1.0.0
+  nitro_media_picker: ^1.0.1
 ```
 
-Requires Flutter 3.29 or later and Dart 3.7 or later. Native platforms use `nitro` 0.9.3.
+Requires Flutter 3.29 or later, Dart 3.7 or later, and `nitro` ^0.9.3.
 
 ## Quick start
 
@@ -90,7 +90,7 @@ These tables describe the values returned by `MediaPicker.instance.capabilities`
 
 Requesting `OutputFormat.heic` or `OutputFormat.webp` where the matching capability is false throws `E_UNSUPPORTED_FORMAT`. Setting `maxVideoDuration` where `supportsVideoTrimming` is false throws `E_UNSUPPORTED_OPERATION`.
 
-On Web, `supportsWebpOutput` is true because most browsers can encode WebP in canvas. If the browser falls back to PNG, `processBytes` and `pickMedia` throw `E_UNSUPPORTED_FORMAT`.
+On Web, `supportsWebpOutput` is true because most browsers can encode WebP in canvas. Encoding calls throw `E_UNSUPPORTED_FORMAT` when the browser falls back to PNG.
 
 ### Pickers and camera
 
@@ -112,7 +112,7 @@ On Web, `supportsWebpOutput` is true because most browsers can encode WebP in ca
 | --- | --- | --- |
 | Android | Make, Model, DateTime, DateTimeOriginal, ImageWidth, ImageHeight, FNumber, ExposureTime, FocalLength, GPS latitude, longitude and altitude, ISOSpeedRatings, Orientation | JPEG only. Copies source tags to the output and sets PixelXDimension, PixelYDimension and Orientation to 1. |
 | iOS and macOS | ImageIO property groups: Exif, TIFF, GPS, and top-level dimensions and orientation | Copies source property groups to the output and sets Orientation to 1. |
-| Windows | Make, Model, DateTimeOriginal, FNumber, ExposureTime, FocalLength, ISOSpeedRatings, GPS latitude and longitude, PixelWidth, PixelHeight | No. |
+| Windows | Make, Model, DateTimeOriginal, Orientation, FNumber, ExposureTime, FocalLength, ISOSpeedRatings, GPS latitude and longitude, PixelWidth, PixelHeight | No. |
 | Linux | `supportsExif` is false. `includeExif` returns Orientation, PixelWidth, PixelHeight, and DPI when GdkPixbuf reports it. Camera EXIF and GPS are not read. | No. |
 | Web | JPEG EXIF subset: Make, Model, Orientation, DateTime, DateTimeOriginal, ExposureTime, FNumber, ISOSpeedRatings, FocalLength. ImageWidth and ImageHeight report the displayed size. | No. Passthrough copies keep the original bytes. Canvas re-encoding strips metadata. |
 
@@ -236,7 +236,7 @@ Install the Flutter Linux build tools and GdkPixbuf development headers. On Ubun
 sudo apt-get install clang cmake ninja-build pkg-config libgtk-3-dev libgdk-pixbuf-2.0-dev
 ```
 
-No runtime daemon or extra library is required. `pickMedia` uses `GtkFileChooserNative`, so the system file chooser portal works when one is installed.
+No extra runtime service is required. `pickMedia` uses `GtkFileChooserNative`, so the system file chooser portal works when one is installed.
 
 ### Web setup
 
@@ -376,7 +376,7 @@ A pre-canceled token fails before the picker opens. When a wait is canceled whil
 - `duration`: `durationMs` as a `Duration`.
 - `extension`: lower-case extension from `fileName` without the dot, or an empty string.
 - `isInMemory`: true when `path` is `null`.
-- `readBytes()`: reads the cache file on native platforms or fetches `uri` on Web. Returns `Future<Uint8List>`.
+- `readBytes()`: reads the cache file on native platforms or reads the stored blob bytes on Web. Returns `Future<Uint8List>`.
 
 #### ExifMetadata
 
@@ -442,6 +442,7 @@ Every failure throws `MediaPickerException` with these fields:
 | `E_PRESENTATION_FAILED` | The picker or camera could not be presented. |
 | `E_UNSUPPORTED_MEDIA` | The selected item cannot be decoded or does not match the requested media kinds. |
 | `E_PROCESSING_FAILED` | A file cannot be read, decoded, copied, or written. |
+| `E_NOT_IMPLEMENTED` | A backend operation is not implemented. |
 | `E_SETUP_REQUIRED` | The native plugin is not attached. |
 | `E_UNKNOWN` | Any other platform error. |
 
@@ -554,7 +555,7 @@ Android persists a pending pick request before it opens the system picker. If An
 
 ### Progress
 
-`MediaPicker.progress` returns a broadcast `Stream<PickProgress>`. `PickProgress` has these fields:
+`MediaPicker.progress` returns a `Stream<PickProgress>`. `PickProgress` has these fields:
 
 | Field | Description |
 | --- | --- |
@@ -564,7 +565,7 @@ Android persists a pending pick request before it opens the system picker. If An
 
 `PickStage` values are `opening`, `processing`, `completed`, `canceled`, and `failed`. `PickProgress.fraction` returns `completed` divided by `total`, clamped to 0 to 1. It returns 0 when `total` is 0.
 
-Picking and capture emit `opening` when the system UI opens. They emit `processing` with item counts, then `completed`, `canceled`, or `failed`. `processFile`, `processBytes`, and `processUri` emit `processing` with 0 of 1, then `completed` with 1 of 1 or `failed`.
+Picking and capture emit `opening` when the system UI opens. They emit `processing` with item counts, then `completed`, `canceled`, or `failed`. Where supported, `processFile`, `processBytes`, and `processUri` emit `processing` with 0 of 1, then `completed` with 1 of 1 or `failed`.
 
 ### Testing helpers
 
@@ -609,9 +610,9 @@ When `format` is `OutputFormat.original` and `maxWidth` and `maxHeight` are `nul
 - Android copies through `FileChannel.transferTo`.
 - Apple platforms use `FileManager.copyItem`.
 - Windows and Linux use `std::filesystem::copy_file`.
-- Web passes the source blob through `OffscreenCanvas` and skips re-encoding.
+- Web decodes the blob URL to read the image dimensions and returns the source blob unchanged.
 
-The copier preserves the original bytes and the original file metadata. The pipeline reads the source dimensions and orientation for the result.
+The copier preserves the original bytes. The pipeline reads the source dimensions and orientation for the result.
 
 ### Image resizing and encoding
 
@@ -637,7 +638,7 @@ Videos are copied to the cache folder and inspected for dimensions, display tran
 
 Trimming is available on Android and Apple platforms:
 
-- **Android** remuxes samples with `MediaExtractor` and `MediaMuxer`. It finds the last video sync sample before the limit, copies samples up to that point, and passes the source rotation to `MediaMuxer`. No video decode or re-encode occurs.
+- **Android** remuxes samples with `MediaExtractor` and `MediaMuxer`. It cuts at the last video sync sample at or before the limit when that sample is after the start, and otherwise copies samples up to the limit. It passes the source rotation to `MediaMuxer`. No video decode or re-encode occurs.
 - **Apple** uses `AVAssetExportSession` with `AVAssetExportPresetPassthrough` first. If the container cannot pass through, it retries with `AVAssetExportPresetHighestQuality` and writes MP4.
 
 Windows, Linux, and Web do not trim videos. Calling them with `maxVideoDuration` throws `E_UNSUPPORTED_OPERATION`.
@@ -738,28 +739,6 @@ The app calls `getPendingResult()` during startup and logs the recovered asset c
 - `example/test_driver/integration_test.dart` is the driver file for `flutter drive` Web integration runs.
 
 The example app in `example/` runs on all supported platforms and has its own [README](example/README.md).
-
-### Continuous integration
-
-`.github/workflows/ci.yml` runs these jobs:
-
-| Job | Runner | Steps |
-| --- | --- | --- |
-| `analyze-test` | Ubuntu | `flutter analyze`, example analysis, unit tests, `flutter pub publish --dry-run` |
-| `web` | Ubuntu | Chrome tests under `dart2js` and `dart2wasm`, example `flutter build web` |
-| `macos` | macOS | Native integration suite on macOS |
-| `ios` | macOS | Boots an available iPhone simulator, runs the native integration suite |
-| `android` | Ubuntu with KVM | Native integration suite on an API 34 emulator, then the process-death script |
-| `linux` | Ubuntu | Installs GTK and GdkPixbuf headers, builds the example for Linux, runs the integration suite under `xvfb-run` |
-| `windows` | Windows | Builds the example for Windows, runs the integration suite |
-
-### Publishing
-
-Publishing is manual:
-
-1. Update `version` in `pubspec.yaml`, the podspec versions in `ios/nitro_media_picker.podspec` and `macos/nitro_media_picker.podspec`, and `CHANGELOG.md`.
-2. Run `flutter analyze`, the unit tests, and `flutter pub publish --dry-run`.
-3. Run `flutter pub publish --force`.
 
 ## Links
 

@@ -1,3 +1,17 @@
+## 1.0.1
+
+Documentation fixes.
+
+### Fixed
+
+- README is self-contained for pub.dev and includes features, platform support, platform setup, the full API reference, performance and architecture notes, testing, and links. The separate `doc/` pages were merged into README and removed.
+- Removed the CI workflow and its README section. The example still documents how to run the test commands locally.
+- Corrected the quick-start example to pass a `PickedAsset` to `generateThumbnail`.
+- Corrected the Web `readBytes()` description. It reads the stored blob bytes instead of fetching the URI.
+- Added Windows EXIF `Orientation` and the `E_NOT_IMPLEMENTED` error code to the reference.
+- Corrected the Web fast-path description, Android video trimming fallback text, progress stream description, and progress behavior for post-processing calls.
+- Updated the install snippet and podspecs for version 1.0.1.
+
 ## 1.0.0
 
 First public release.
