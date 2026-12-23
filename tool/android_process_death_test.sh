@@ -40,7 +40,7 @@ printf '%s' "$XML" | "${ADB[@]}" shell \
 "${ADB[@]}" shell am start -n "$ACTIVITY" >/dev/null
 
 for _ in $(seq 1 60); do
-  if "${ADB[@]}" logcat -d -s flutter:V | grep -q 'nitro_media_picker recovered: 1 item(s) recovered.jpg'; then
+  if "${ADB[@]}" logcat -d -s flutter:V | grep -q 'nitro_media_picker recovered: count=1 files=recovered.jpg'; then
     echo "PASS: fresh process recovered 1 pending asset (recovered.jpg)"
     "${ADB[@]}" shell am force-stop "$PKG" || true
     exit 0

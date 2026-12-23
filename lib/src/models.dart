@@ -1,6 +1,6 @@
 /// Public, platform-neutral types for `nitro_media_picker`.
 ///
-/// Nothing here exposes a Nitro-generated class: the FFI records stay private
+/// Nothing here exposes a Nitro-generated class. The FFI records stay private
 /// to `backend_native.dart` so the API can evolve without breaking callers.
 library;
 
@@ -23,13 +23,13 @@ enum OutputFormat {
   jpeg,
   png,
 
-  /// HEIC. Only available where [MediaPickerCapabilities.supportsHeicOutput]
-  /// is true (Apple platforms); elsewhere it fails with
-  /// [MediaPickerErrorCode.unsupportedFormat] instead of silently writing JPEG.
+  /// HEIC. Available only where [MediaPickerCapabilities.supportsHeicOutput]
+  /// is true on Apple platforms. Other platforms throw
+  /// [MediaPickerErrorCode.unsupportedFormat].
   heic,
 
-  /// WebP. Only available where [MediaPickerCapabilities.supportsWebpOutput]
-  /// is true (Android and Web); elsewhere it fails with
+  /// WebP. Available only where [MediaPickerCapabilities.supportsWebpOutput]
+  /// is true on Android and Web. Other platforms throw
   /// [MediaPickerErrorCode.unsupportedFormat].
   webp;
 
@@ -53,9 +53,10 @@ enum CameraDevice {
 /// Reads the bytes of a picked asset. Supplied by the active backend.
 typedef AssetBytesReader = Future<Uint8List> Function();
 
-/// Decoding/encoding options shared by picking, capturing and post-processing.
+/// Decoding and encoding options shared by picking, capturing, and
+/// post-processing.
 ///
-/// `null` means "no limit" — there are no magic zero values.
+/// `null` means no limit.
 class MediaProcessingOptions {
   /// Scale images down so the longest side fits this width, in pixels.
   final int? maxWidth;
@@ -69,15 +70,16 @@ class MediaProcessingOptions {
   /// Output format for images.
   final OutputFormat format;
 
-  /// Include EXIF/GPS/TIFF metadata in [PickedAsset.exif] (and in the written
-  /// image where the platform supports writing it, e.g. Apple and Android).
+  /// Include EXIF, GPS, and TIFF metadata in [PickedAsset.exif]. On Apple
+  /// platforms and Android, this also writes metadata into the re-encoded
+  /// image.
   final bool includeExif;
 
-  /// Trim picked/captured videos to at most this duration.
+  /// Trim picked or captured videos to at most this duration.
   ///
-  /// Enforced after capture/pick where
-  /// [MediaPickerCapabilities.supportsVideoTrimming] is true (Apple platforms
-  /// and Android); elsewhere setting it throws
+  /// Enforced after capture or pick where
+  /// [MediaPickerCapabilities.supportsVideoTrimming] is true. Apple platforms
+  /// and Android support trimming. Setting this on other platforms throws
   /// [MediaPickerErrorCode.unsupportedOperation].
   final Duration? maxVideoDuration;
 
@@ -90,7 +92,7 @@ class MediaProcessingOptions {
     this.maxVideoDuration,
   });
 
-  /// Byte-for-byte pass-through: no resize, no re-encode, no metadata read.
+  /// Copies bytes without resizing, re-encoding, or reading metadata.
   static const MediaProcessingOptions none = MediaProcessingOptions();
 
   /// Whether any image resizing was requested.
@@ -163,7 +165,7 @@ class PickMediaOptions {
   /// [MediaPickerCapabilities.supportsOrderedSelection] is true.
   final bool orderedSelection;
 
-  /// Resize/encode/metadata options applied to every picked image/video.
+  /// Resize, encode, and metadata options applied to every picked image or video.
   final MediaProcessingOptions processing;
 
   const PickMediaOptions({
@@ -259,11 +261,11 @@ class CaptureMediaOptions {
   final CameraDevice camera;
 
   /// Longest video the camera UI offers, or `null` for no limit. This is a
-  /// camera-app hint; for a strictly enforced limit use
+  /// camera-app hint. For a strictly enforced limit, use
   /// [MediaProcessingOptions.maxVideoDuration].
   final Duration? maxDuration;
 
-  /// Resize/encode/metadata options applied to the captured image/video.
+  /// Resize, encode, and metadata options applied to the captured image or video.
   final MediaProcessingOptions processing;
 
   const CaptureMediaOptions({
@@ -337,7 +339,7 @@ class MediaPickerCapabilities {
   /// A system picker exists and can return library assets.
   final bool canPick;
 
-  /// A camera UI can be opened for photos/videos.
+  /// A camera UI can be opened for photos or videos.
   final bool canCapture;
 
   /// Videos can be picked or captured.
@@ -462,19 +464,19 @@ class MediaPickerCapabilities {
       'supportsSaveToGallery: $supportsSaveToGallery)';
 }
 
-/// Typed EXIF/GPS metadata normalised across every platform.
+/// Typed EXIF and GPS metadata normalized across every platform.
 ///
-/// Raw platform keys differ (Apple nests groups such as `Exif`/`TIFF`/`GPS`
-/// and reports `PixelWidth`, Android uses flat string attributes and
-/// `ImageWidth`, Windows uses `PixelWidth`). [ExifMetadata.fromMap] folds all
-/// of them into the same fields; [raw] keeps the original map.
+/// Raw platform keys differ. Apple nests groups such as `Exif`, `TIFF`, and
+/// `GPS`, and reports `PixelWidth`. Android uses flat string attributes and
+/// `ImageWidth`. Windows uses `PixelWidth`. [ExifMetadata.fromMap] maps all
+/// of them to the same fields. [raw] keeps the original map.
 class ExifMetadata {
   final String? make;
   final String? model;
   final String? dateTime;
   final String? dateTimeOriginal;
 
-  /// Pixel width reported by the metadata (EXIF ImageWidth/PixelWidth).
+  /// Pixel width reported by the metadata, from `ImageWidth` or `PixelWidth`.
   final int? width;
 
   /// Pixel height reported by the metadata.
@@ -525,8 +527,8 @@ class ExifMetadata {
     this.raw = const {},
   });
 
-  /// Normalises a platform metadata map (Apple grouped/nested, Android flat
-  /// string attributes, Windows flat, Web JPEG subset).
+  /// Normalizes a platform metadata map from Apple grouped maps, Android flat
+  /// string attributes, Windows flat tags, or the Web JPEG subset.
   factory ExifMetadata.fromMap(Map<String, dynamic> map) {
     final flat = _flattenExif(map);
     return ExifMetadata(
@@ -568,7 +570,7 @@ class ExifMetadata {
     );
   }
 
-  /// Normalised view of the known fields (without [raw]).
+  /// Normalized view of the known fields (without [raw]).
   Map<String, dynamic> toMap() => {
     if (make != null) 'Make': make,
     if (model != null) 'Model': model,
@@ -777,7 +779,7 @@ class PickedAsset {
   /// Photo library identifier when the platform exposes one.
   final String? assetId;
 
-  /// Normalised EXIF/GPS metadata when `includeExif` was requested.
+  /// Normalized EXIF and GPS metadata when `includeExif` was requested.
   final ExifMetadata? exif;
 
   final AssetBytesReader? _readBytes;
@@ -810,7 +812,8 @@ class PickedAsset {
     return fileName.substring(dot + 1).toLowerCase();
   }
 
-  /// Reads the asset bytes. Native reads the cache file; web fetches [uri].
+  /// Reads the asset bytes. Native platforms read the cache file. Web fetches
+  /// [uri].
   Future<Uint8List> readBytes() async {
     final reader = _readBytes;
     if (reader == null) {
@@ -858,10 +861,10 @@ class PickedAsset {
 
 /// Result of a pick or capture.
 class PickResult {
-  /// True when the user dismissed the picker/camera without choosing.
+  /// True when the user dismissed the picker or camera without choosing.
   final bool canceled;
 
-  /// Picked assets; empty when [canceled].
+  /// Picked assets. Empty when [canceled] is true.
   final List<PickedAsset> assets;
 
   const PickResult._({required this.canceled, required this.assets});
@@ -915,7 +918,7 @@ class PickCancelToken {
   /// Whether [cancel] has been called.
   bool get isCanceled => _completer.isCompleted;
 
-  /// Completes when [cancel] is called; never completes otherwise.
+  /// Completes when [cancel] is called. It never completes otherwise.
   Future<void> get whenCanceled => _completer.future;
 
   /// Cancels the operation waiting on this token.
@@ -924,18 +927,18 @@ class PickCancelToken {
   }
 }
 
-/// Stage of a pick/capture reported by [MediaPicker.progress].
+/// Stage of a pick or capture reported by [MediaPicker.progress].
 enum PickStage {
   /// The OS picker or camera UI is open and waiting for the user.
   opening,
 
-  /// Chosen items are being decoded/copied/processed.
+  /// Chosen items are being decoded, copied, or processed.
   processing,
 
   /// The operation finished (see `PickResult`).
   completed,
 
-  /// The user dismissed the picker/camera.
+  /// The user dismissed the picker or camera.
   canceled,
 
   /// The operation failed.
@@ -950,19 +953,20 @@ enum PickStage {
   };
 }
 
-/// Progress event for the current/last pick or capture.
+/// Progress event for the current or last pick or capture.
 class PickProgress {
   final PickStage stage;
 
   /// Items processed so far (during [PickStage.processing]).
   final int completed;
 
-  /// Total items being processed; 0 while the picker is still open.
+  /// Total items being processed. 0 while the picker is still open.
   final int total;
 
   const PickProgress({required this.stage, this.completed = 0, this.total = 0});
 
-  /// `completed / total` clamped to 0..1 (0 when [total] is 0).
+  /// `completed` divided by `total`, clamped to 0 to 1. Returns 0 when
+  /// [total] is 0.
   double get fraction =>
       total <= 0 ? 0 : (completed / total).clamp(0, 1).toDouble();
 
@@ -1021,8 +1025,8 @@ class MediaPickerException implements Exception {
 
   const MediaPickerException(this.code, this.message, {this.cause});
 
-  /// True when the platform simply cannot do what was asked, so retrying will
-  /// not help. Check [MediaPickerCapabilities] instead of relying on this.
+  /// True when the platform cannot do what was asked, so retrying will not
+  /// help. Check [MediaPickerCapabilities] instead of relying on this.
   bool get isUnsupported =>
       code == MediaPickerErrorCode.unsupportedFormat ||
       code == MediaPickerErrorCode.unsupportedOperation ||

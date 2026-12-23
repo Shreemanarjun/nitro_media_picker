@@ -1,69 +1,27 @@
 ## 1.0.0
 
+First public release.
+
 ### Added
 
-- `ExifMetadata` typed model (`make`, `model`, `dateTime`, `dateTimeOriginal`, `width`, `height`, `orientation`, `iso`, `fNumber`, `exposureTime`, `focalLength`, GPS lat/long/altitude + `raw`). `PickedAsset.exif` is now `ExifMetadata?` and normalises Apple grouped maps, Android flat string/rational attributes, Windows flat tags and the Web JPEG reader.
-- `OutputFormat.webp` on Android and Web (`supportsWebpOutput`); blocked with `E_UNSUPPORTED_FORMAT` elsewhere.
-- `generateThumbnail(asset, maxDimension:, at:, quality:)` returning JPEG bytes; images are downscaled through the pipeline (temp cache cleaned up), videos extract a frame on Android, iOS, macOS and Web (`supportsVideoThumbnails`).
-- `MediaProcessingOptions.maxVideoDuration` and enforced `CaptureMediaOptions.maxDuration` on video: Apple uses `AVAssetExportSession` (passthrough with re-encode fallback), Android remuxes with `MediaExtractor`/`MediaMuxer` on a keyframe boundary (`supportsVideoTrimming`).
-- `processUri(uri, [options])` on every platform (native `file://`/paths, web fetch of blob/HTTP URLs).
-- `deleteAsset(asset)` and `saveAsset(asset, path:)` (native copy with parent directories; web browser download).
-- `refreshCapabilities()` and new capability flags: `supportsWebpOutput`, `supportsVideoThumbnails`, `supportsVideoTrimming`, `supportsExifWrite`.
-- iOS ordered selection is now reported (`supportsOrderedSelection` on iOS 15+, backed by `PHPickerConfiguration.selection = .ordered`).
-- Android writes EXIF back into re-encoded JPEGs when `includeExif` is true (`supportsExifWrite`).
-- Option presets: `PickMediaOptions.photo()`, `.video()`, `.mixed()`, `CaptureMediaOptions.photo()`, `.video()`.
-- `PickCancelToken` + `pickWithCancel` / `captureWithCancel` (and top-level `pickMediaWithCancel` / `captureMediaWithCancel`) reject with `E_CANCELED` while pending; the native dialog finishes in the background.
-- `MediaPickerException.cause` carries the original platform exception.
-- `package:nitro_media_picker/testing.dart` with `FakeMediaPickerPlatform` for injectable tests.
-- Web file-input cancel fallback (window focus) for browsers without the `cancel` event; web EXIF parser now returns real rational doubles instead of millisecond-rounded ints.
-- Cache pruning: `pruneCache({maxAge, maxBytes})` returning `CachePruneResult(removedFiles, freedBytes)` on every backend (age first, then oldest files until the byte cap; `maxBytes: 0` clears everything).
-- `saveToGallery(asset)` on Android (MediaStore insert into Pictures/Videos; pending flag on API 29+, write-permission check below 10) with `supportsSaveToGallery` capability flag.
-- Progress stream: `MediaPicker.progress` (`PickProgress` with `PickStage.opening/processing/completed/canceled/failed`, completed/total counts and `fraction`) emitted from native (Kotlin/Apple/C++) and Web backends; per-item counts during picking and during `processBytes`/`processFile`/`processUri`.
-- Native picker cancellation: `cancelActivePicker()` dismisses the active picker/camera on Android (`finishActivity`), iOS (`PHPickerViewController`/`UIImagePickerController` dismiss with one-shot continuation guards) and macOS (`NSOpenPanel.cancel` / camera window cancel); `PickCancelToken` also requests it. Returns `false` on Windows/Linux/Web.
-- Android process-death recovery test script `tool/android_process_death_test.sh` (seeds persisted result, launches a fresh process and verifies recovery through logcat) and fixture-based large-image memory-budget test (6000x5000 JPEG → 3000x2500 on Android).
-- Android CI step for the process-death recovery script.
-- Example assets `test_clip.mp4` and `large_6000x5000.jpg` for video/large-image integration tests.
-- GitHub Actions CI matrix (analyze/unit, web dart2js+dart2wasm, macOS, iOS simulator, Android emulator, Linux, Windows, publish dry run).
-- Example video fixture + `test_driver/integration_test.dart` for web integration runs.
-
-### Changed
-
-- Renamed `ImageProcessingOptions` to `MediaProcessingOptions` (now covers video trimming too). Update imports/usages.
-- Linux and Windows desktop builds no longer carry a stale `src/HybridNitroMediaPicker.cpp` stub; desktop CMake requires `NITRO_IMPL_SRC_nitro_media_picker` from the platform build.
-- `PickedAsset.extension` convenience getter.
-- README/API docs rewritten for the new surface and honest per-platform capability table.
-
-### Platform foundations
-First release.
-
-- Pick photos and videos from the system library on Android, iOS, macOS,
-  Windows, Linux and Web, using the native picker on every platform (Photo
-  Picker on Android, PHPicker on iOS, NSOpenPanel on macOS, IFileOpenDialog on
-  Windows, GtkFileChooserNative on Linux, file input on Web).
-- Capture photos and videos with the camera on Android, iOS, macOS and Web;
-  Windows and Linux report no capture capability.
-- Platform capabilities (`MediaPickerCapabilities`) with typing-safe gating:
-  unsupported operations throw `E_UNSUPPORTED_OPERATION`, and `OutputFormat.heic`
-  throws `E_UNSUPPORTED_FORMAT` where HEIC encoding is unavailable instead of
-  silently writing JPEG.
-- Immutable options (`MediaProcessingOptions`, `PickMediaOptions`,
-  `CaptureMediaOptions`) with nullable "no limit" fields, `copyWith`, `==`,
-  `hashCode` and `toString`.
-- `MediaPicker` facade plus top-level functions; `MediaPickerPlatform` is an
-  injectable seam (`MediaPicker(platform: ...)`, `debugSetMediaPickerPlatform`)
-  for tests.
-- Picked and captured files are written into the app cache folder (Web uses
-  in-memory Blob object URLs; `PickedAsset.path` is `null` there). Originals
-  are never modified. `PickedAsset.readBytes()` reads the asset bytes on every
-  platform.
-- Optional image resizing and re-encoding (JPEG, PNG, HEIC on Apple) with EXIF
-  orientation applied to the pixels and memory-bounded decoding (96 MB
-  decoded-bitmap budget on Android).
-- Optional EXIF/GPS metadata in results and re-encoded files.
-- Videos are copied untouched and inspected for dimensions and duration.
-- Android process-death recovery via non-blocking `getPendingResult(timeout:)`
-  that distinguishes "nothing pending", "canceled" and "picked".
-- `processBytes` works on every platform; `processFile` is native-only and
-  throws `E_UNSUPPORTED_OPERATION` on Web.
-- Nitro FFI bridge (`nitro` 0.9.3) on native platforms, async native work off
-  the UI thread, up to 3 picked items processed concurrently.
+- System pickers on Android, iOS, macOS, Windows, Linux, and Web. Android uses the system Photo Picker with a Play services backport and a document picker fallback. iOS uses `PHPickerViewController` with a legacy picker on iOS 13. macOS uses `NSOpenPanel`, Windows uses `IFileOpenDialog`, Linux uses `GtkFileChooserNative`, and Web uses `<input type="file">`.
+- Camera capture on Android, iOS, macOS, and Web. Windows and Linux report `canCapture: false` and throw `E_UNSUPPORTED_OPERATION` for capture.
+- `MediaPicker`, top-level convenience functions, and `MediaPickerPlatform`. `package:nitro_media_picker/testing.dart` provides `FakeMediaPickerPlatform`.
+- `MediaPickerCapabilities` with `refreshCapabilities()`. Unsupported output formats throw `E_UNSUPPORTED_FORMAT`. Unsupported operations throw `E_UNSUPPORTED_OPERATION`.
+- Immutable `PickMediaOptions`, `CaptureMediaOptions`, and `MediaProcessingOptions` with `copyWith`, `==`, `hashCode`, and `toString`. Presets include `PickMediaOptions.photo()`, `PickMediaOptions.video()`, `PickMediaOptions.mixed()`, `CaptureMediaOptions.photo()`, and `CaptureMediaOptions.video()`.
+- Typed `ExifMetadata` with make, model, dates, dimensions, orientation, ISO, aperture, exposure time, focal length, GPS coordinates, and the raw platform map. `includeExif` reads metadata and writes it into re-encoded images on Apple platforms and Android.
+- Image resizing and re-encoding to JPEG, PNG, HEIC on Apple platforms, and WebP on Android and Web. Android caps decoded bitmaps at 96 MB.
+- `MediaPicker.progress` with `PickProgress` stages, item counts, and `fraction`.
+- `generateThumbnail` for images on every platform and for videos on Android, iOS, macOS, and Web.
+- Video trimming with `MediaProcessingOptions.maxVideoDuration`. Android remuxes samples on a keyframe boundary. Apple uses `AVAssetExportSession` with a passthrough export and a re-encode fallback. `CaptureMediaOptions.maxDuration` is enforced the same way on video capture.
+- `processBytes` on every platform, `processFile` on native platforms, and `processUri` for `file://` URIs and paths on native platforms and for blob or HTTP URLs on Web.
+- `deleteAsset`, `saveAsset`, `clearCache`, and `pruneCache` with `CachePruneResult`. `pruneCache` applies an age limit and a byte limit, and `maxBytes: 0` removes every cached file.
+- Android `saveToGallery` through `MediaStore` with `supportsSaveToGallery`.
+- `cancelActivePicker()` on Android, iOS, and macOS, and `PickCancelToken` with `pickWithCancel` and `captureWithCancel`. Top-level variants are `pickMediaWithCancel` and `captureMediaWithCancel`.
+- `MediaPickerException.cause` with the original platform exception.
+- Web file input cancellation through the `cancel` event, with a window focus fallback for browsers without that event. The web EXIF parser reads rational values as doubles.
+- Android process-death recovery through `getPendingResult()`. This includes `tool/android_process_death_test.sh`, an integration test that seeds a saved result and checks recovery in a fresh app process.
+- Nitro FFI bridge on Android, iOS, macOS, Windows, and Linux with `nitro` 0.9.3. Native backends process up to three picked items concurrently off the UI thread and preserve input order.
+- Integration fixtures `example/assets/test_clip.mp4` and `example/assets/large_6000x5000.jpg`. The Android suite uses the 30 MP image to check the 96 MB decoded-bitmap budget.
+- GitHub Actions CI workflow covering analysis, unit tests, Chrome tests under `dart2js` and `dart2wasm`, macOS, iOS simulator, Android emulator, Linux, Windows, and a publish dry run.
+- Example web integration driver at `example/test_driver/integration_test.dart`.

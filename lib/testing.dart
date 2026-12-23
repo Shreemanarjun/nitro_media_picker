@@ -17,9 +17,9 @@ export 'src/platform.dart' show MediaPickerPlatform;
 /// In-memory [MediaPickerPlatform] that records every call and returns
 /// configurable results.
 ///
-/// Every capability flag defaults to `false`; pass a
-/// [MediaPickerCapabilities] with the flags the test needs. Mutate the
-/// fields between calls to change behaviour.
+/// Every capability flag defaults to `false`. Pass a
+/// [MediaPickerCapabilities] with the flags the test needs. Mutate the fields
+/// between calls to change behavior.
 class FakeMediaPickerPlatform implements MediaPickerPlatform {
   FakeMediaPickerPlatform({
     this.capabilitiesValue = MediaPickerCapabilities.none,
@@ -51,7 +51,7 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   /// Returned by [hasPendingPick].
   bool hasPendingPickValue;
 
-  /// Returned by [videoThumbnail]; defaults to a 3-byte stub.
+  /// Returned by [videoThumbnail]. Defaults to a 3-byte stub.
   Uint8List? thumbnailResult;
 
   /// Returned by [clearCache].
@@ -66,7 +66,8 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   /// Returned by [cancelActivePicker].
   bool cancelResult;
 
-  /// Overrides the asset returned by [processFile]/[processUri]/[processBytes].
+  /// Overrides the asset returned by [processFile], [processUri], or
+  /// [processBytes].
   PickedAsset? processedAsset;
 
   /// When set, [processUri] throws this instead of returning an asset.

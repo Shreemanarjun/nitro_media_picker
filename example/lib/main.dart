@@ -90,8 +90,8 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
       final pending = await getPendingResult();
       if (pending != null && pending.hasResult) {
         debugPrint(
-          'nitro_media_picker recovered: ${pending.assets.length} item(s) '
-          '${pending.assets.map((a) => a.fileName).join(',')}',
+          'nitro_media_picker recovered: count=${pending.assets.length} '
+          'files=${pending.assets.map((a) => a.fileName).join(',')}',
         );
       }
       if (pending != null && pending.hasResult && mounted) {

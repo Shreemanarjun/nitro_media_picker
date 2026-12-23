@@ -2,8 +2,8 @@ import 'package:nitro/nitro.dart';
 
 part 'nitro_media_picker.g.dart';
 
-/// Native-only spec. Web is implemented in Dart (see `backend_web.dart`) and
-/// never loads this library because of the conditional export in the barrel.
+/// Native-only spec. Web is implemented in `backend_web.dart`. The conditional
+/// export in the barrel keeps this library off Web.
 
 @HybridEnum()
 enum NativeMediaKind { image, video }
@@ -51,10 +51,10 @@ class NativeCapabilities {
 
 /// Flat options record understood by every native backend.
 ///
-/// [allowImages]/[allowVideos] encode the requested media kinds as booleans so
-/// the record holds only primitive scalars and one enum. `0` means "no limit"
-/// for [selectionLimit], [maxWidth], [maxHeight] and [maxDurationSeconds];
-/// the Dart layer translates `null` into `0`.
+/// [allowImages] and [allowVideos] encode the requested media kinds as
+/// booleans, so the record holds only primitive scalars and one enum. `0`
+/// means no limit for [selectionLimit], [maxWidth], [maxHeight], and
+/// [maxDurationSeconds]. The Dart layer converts `null` to `0`.
 @HybridRecord()
 class NativePickerOptions {
   final bool allowImages;
@@ -67,8 +67,8 @@ class NativePickerOptions {
   final NativeOutputFormat format;
   final bool includeExif;
 
-  /// Trim picked/processed videos to at most this many milliseconds (0 = keep
-  /// the full duration).
+  /// Trim picked or processed videos to at most this many milliseconds. `0`
+  /// keeps the full duration.
   final int maxVideoDurationMs;
 
   const NativePickerOptions({
@@ -96,8 +96,8 @@ class NativeCaptureOptions {
   final NativeOutputFormat format;
   final bool includeExif;
 
-  /// Trim the captured video to at most this many milliseconds (0 = keep the
-  /// full duration).
+  /// Trim the captured video to at most this many milliseconds. `0` keeps the
+  /// full duration.
   final int maxVideoDurationMs;
 
   const NativeCaptureOptions({
@@ -125,10 +125,11 @@ class NativeCachePruneResult {
   });
 }
 
-/// Progress event emitted while a pick/capture is running.
+/// Progress event emitted while a pick or capture runs.
 ///
-/// [stage]: 0 = picker opening, 1 = processing, 2 = completed, 3 = canceled,
-/// 4 = failed. [completed]/[total] count processed assets for stage 1.
+/// [stage] is 0 for opening, 1 for processing, 2 for completed, 3 for
+/// canceled, and 4 for failed. [completed] and [total] count processed assets
+/// during processing.
 @HybridRecord()
 class NativeProgress {
   final int stage;
@@ -185,7 +186,7 @@ class PickedMedia {
 abstract class NitroMediaPicker extends HybridObject {
   static final NitroMediaPicker instance = _NitroMediaPickerImpl();
 
-  /// What this platform can actually do. Cheap: the record holds eight bools.
+  /// What this platform can actually do. The record holds thirteen booleans.
   @nitroNativeAsync
   Future<NativeCapabilities> capabilities();
 
@@ -198,11 +199,11 @@ abstract class NitroMediaPicker extends HybridObject {
   @nitroNativeAsync
   Future<List<PickedMedia>> captureMedia(NativeCaptureOptions options);
 
-  /// Android only: whether a pick/capture is still open or a result is waiting
-  /// after the app process was killed. Synchronous and non-blocking.
+  /// Android only: whether a pick or capture is still open or a result is
+  /// waiting after the app process was killed. Synchronous and non-blocking.
   bool hasPendingRequest();
 
-  /// Android only: a pick/capture whose result survived process death.
+  /// Android only: a pick or capture whose result survived process death.
   ///
   /// [timeoutMs] of 0 returns immediately. A positive value waits up to that
   /// long for an in-flight result. Empty when there is nothing to return.
@@ -219,22 +220,23 @@ abstract class NitroMediaPicker extends HybridObject {
   @nitroNativeAsync
   Future<NativeCachePruneResult> pruneCache(int maxAgeMs, int maxBytes);
 
-  /// Saves the file at [path] into the system gallery/photo library.
+  /// Saves the file at [path] into the system gallery or photo library.
   @nitroNativeAsync
   Future<bool> saveToGallery(String path);
 
-  /// Dismisses the picker/camera opened by this package in this process.
+  /// Dismisses the picker or camera opened by this package in this process.
   /// Returns true when an active picker was asked to close.
   @nitroNativeAsync
   Future<bool> cancelActivePicker();
 
-  /// Emits progress for the current/last pick or capture.
+  /// Emits progress for the current or last pick or capture.
   @NitroStream(backpressure: Backpressure.dropLatest)
   Stream<NativeProgress> onProgress();
 
-  /// Writes a JPEG thumbnail of the video at [path] at [timeMs] (clamped to
-  /// the duration), at most [maxDimension] pixels on its longest side, and
-  /// returns it as a cached [PickedMedia] image record.
+  /// Writes a JPEG thumbnail of the video at [path] at [timeMs]. The timestamp
+  /// is clamped to the video duration. The thumbnail is at most [maxDimension]
+  /// pixels on its longest side and is returned as a cached [PickedMedia]
+  /// image record.
   @nitroNativeAsync
   Future<PickedMedia> videoThumbnail(String path, int timeMs, int maxDimension);
 

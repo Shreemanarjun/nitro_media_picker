@@ -30,8 +30,8 @@ class MediaPicker {
   /// The active backend.
   MediaPickerPlatform get platform => _platform;
 
-  /// What this platform can actually do. Cached after the first call; use
-  /// [refreshCapabilities] to re-query.
+  /// What this platform can actually do. Cached after the first call. Use
+  /// [refreshCapabilities] to query the backend again.
   Future<MediaPickerCapabilities> get capabilities async =>
       _capabilities ??= await _platform.capabilities();
 
@@ -49,8 +49,8 @@ class MediaPicker {
     _progress = null;
   }
 
-  /// Progress events for the current/last pick or capture: opening, per-item
-  /// processing counts, completion, cancellation and failure.
+  /// Progress events for the current or last pick or capture: opening,
+  /// per-item processing counts, completion, cancellation, and failure.
   Stream<PickProgress> get progress => _progress ??= _platform.progress;
 
   /// Opens the system photo picker.
@@ -66,8 +66,9 @@ class MediaPicker {
 
   /// Like [pick], but [cancelToken] can cancel the Dart-side wait.
   ///
-  /// The OS picker dialog stays open until dismissed (see [PickCancelToken]);
-  /// cancellation throws `E_CANCELED`.
+  /// Cancellation throws `E_CANCELED`. The native side is asked to dismiss the
+  /// dialog on Android, iOS, and macOS. The dialog stays open on Windows,
+  /// Linux, and Web. See [PickCancelToken].
   Future<PickResult> pickWithCancel(
     PickMediaOptions options,
     PickCancelToken cancelToken,
@@ -104,8 +105,9 @@ class MediaPicker {
 
   /// Like [capture], but [cancelToken] can cancel the Dart-side wait.
   ///
-  /// The camera UI stays open until dismissed (see [PickCancelToken]);
-  /// cancellation throws `E_CANCELED`.
+  /// Cancellation throws `E_CANCELED`. The native side is asked to dismiss the
+  /// camera UI on Android, iOS, and macOS. The UI stays open on Windows, Linux,
+  /// and Web. See [PickCancelToken].
   Future<PickResult> captureWithCancel(
     CaptureMediaOptions options,
     PickCancelToken cancelToken,
@@ -151,7 +153,7 @@ class MediaPicker {
     return _withCancel(_platform.captureMedia(effective), cancelToken);
   }
 
-  /// A pick/capture that survived the Android app process being killed while
+  /// A pick or capture that survived the Android app process being killed while
   /// the picker or camera was open.
   ///
   /// Call once when the app starts. Non-blocking by default. Returns:
@@ -160,7 +162,7 @@ class MediaPicker {
   /// * `PickResult.canceled()` when the user canceled that pick;
   /// * `PickResult.picked(...)` when it produced assets, consuming the result.
   ///
-  /// Always `null` on iOS, macOS, Windows, Linux and web.
+  /// Always `null` on iOS, macOS, Windows, Linux, and Web.
   Future<PickResult?> getPendingResult({
     Duration timeout = Duration.zero,
   }) async {
@@ -180,14 +182,15 @@ class MediaPicker {
   /// Removes cached files older than [maxAge] and then the oldest remaining
   /// files until the cache is at most [maxBytes] bytes.
   ///
-  /// Pass [maxAge] and/or [maxBytes]; at least one is required. `maxBytes: 0`
-  /// removes every cached file (like [clearCache]) and counts the reclaimed
-  /// bytes. On web both limits apply to the object URLs this package created.
+  /// Pass [maxAge], [maxBytes], or both. At least one is required.
+  /// `maxBytes: 0` removes every cached file, like [clearCache], and counts the
+  /// reclaimed bytes. On Web, both limits apply to the object URLs this package
+  /// created.
   Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) async {
     if (maxAge == null && maxBytes == null) {
       throw const MediaPickerException(
         MediaPickerErrorCode.invalidOptions,
-        'pruneCache needs maxAge and/or maxBytes',
+        'pruneCache needs maxAge, maxBytes, or both',
       );
     }
     if (maxAge != null && maxAge <= Duration.zero) {
@@ -210,9 +213,9 @@ class MediaPicker {
 
   /// Copies [asset] into the system gallery or photo library.
   ///
-  /// Android only today (`supportsSaveToGallery`): inserts into `MediaStore`
-  /// Pictures/Videos without needing a storage permission on API 29+. Throws
-  /// `E_UNSUPPORTED_OPERATION` elsewhere.
+  /// Android only (`supportsSaveToGallery`): inserts into `MediaStore` Pictures
+  /// or Videos and needs no storage permission on Android 10 and later. Other
+  /// platforms throw `E_UNSUPPORTED_OPERATION`.
   Future<bool> saveToGallery(PickedAsset asset) async {
     final caps = await capabilities;
     if (!caps.supportsSaveToGallery) {
@@ -224,26 +227,27 @@ class MediaPicker {
     return _platform.saveToGallery(asset);
   }
 
-  /// Dismisses the picker/camera opened by this package in this process.
+  /// Dismisses the picker or camera opened by this package in this process.
   ///
-  /// Works on Android, iOS and macOS; returns false when no picker is active
-  /// or the platform cannot close system dialogs (Windows, Linux, web).
+  /// Works on Android, iOS, and macOS. Returns false when no picker is active or
+  /// the platform cannot close system dialogs. Windows, Linux, and Web return
+  /// false.
   Future<bool> cancelActivePicker() => _platform.cancelActivePicker();
 
   /// Saves a copy of [asset].
   ///
-  /// Native platforms copy the cache file to [path] (required; parent
-  /// directories are created). On web [path] is ignored and the browser
-  /// downloads the asset under [PickedAsset.fileName]. The original cached
-  /// asset is untouched.
+  /// Native platforms copy the cache file to the required [path] and create
+  /// parent directories. On Web, [path] is ignored and the browser downloads
+  /// the asset under [PickedAsset.fileName]. The original cached asset is
+  /// untouched.
   Future<void> saveAsset(PickedAsset asset, {String? path}) =>
       _platform.saveAsset(asset, path: path);
 
   /// Runs a copy of the image file at [path] through the same processing
   /// pipeline as a picked image. The original file is never modified.
   ///
-  /// Native only: web has no filesystem and throws `E_UNSUPPORTED_OPERATION`;
-  /// use [processBytes] or [processUri] there.
+  /// Native only. Web has no filesystem and throws `E_UNSUPPORTED_OPERATION`.
+  /// Use [processBytes] or [processUri] on Web.
   Future<PickedAsset> processFile(
     String path, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
@@ -258,8 +262,8 @@ class MediaPicker {
   /// Runs the resource at [uri] through the same processing pipeline as a
   /// picked image or video.
   ///
-  /// Native accepts `file://` URIs and bare paths; web fetches the URL (a
-  /// `blob:` URL from a picked asset, or HTTP(S) with CORS).
+  /// Native platforms accept `file://` URIs and bare paths. Web fetches the URL.
+  /// Blob URLs and HTTP or HTTPS URLs with CORS work.
   Future<PickedAsset> processUri(
     String uri, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
@@ -271,8 +275,8 @@ class MediaPicker {
     return _platform.processUri(uri, validated);
   }
 
-  /// Runs encoded image [data] (with [fileExtension], e.g. `jpg` or `png`)
-  /// through the same processing pipeline as a picked image.
+  /// Runs encoded image [data] through the same pipeline as a picked image.
+  /// Pass the format in [fileExtension], for example `jpg` or `png`.
   Future<PickedAsset> processBytes(
     Uint8List data,
     String fileExtension, [
@@ -284,14 +288,15 @@ class MediaPicker {
     return _platform.processBytes(data, fileExtension, validated);
   }
 
-  /// Generates a JPEG thumbnail (at most [maxDimension] pixels on its longest
-  /// side) for [asset].
+  /// Generates a JPEG thumbnail for [asset] with at most [maxDimension] pixels
+  /// on its longest side.
   ///
-  /// Images are decoded and downscaled through [processBytes]. Videos extract
-  /// a frame at [at] on platforms where
-  /// [MediaPickerCapabilities.supportsVideoThumbnails] is true (Android, iOS,
-  /// macOS, web); elsewhere video thumbnails throw `E_UNSUPPORTED_OPERATION`.
-  /// Throws `E_UNSUPPORTED_MEDIA` when the image format cannot be decoded.
+  /// Images are decoded and downscaled through [processBytes]. Videos extract a
+  /// frame at [at] where
+  /// [MediaPickerCapabilities.supportsVideoThumbnails] is true. Android, iOS,
+  /// macOS, and Web support video thumbnails. Other platforms throw
+  /// `E_UNSUPPORTED_OPERATION`. The method throws `E_UNSUPPORTED_MEDIA` when the
+  /// image format cannot be decoded.
   Future<Uint8List> generateThumbnail(
     PickedAsset asset, {
     int maxDimension = 256,
@@ -468,7 +473,8 @@ Future<PickResult?> getPendingResult({Duration timeout = Duration.zero}) =>
 /// Deletes every cached file (or web object URL). See [MediaPicker.clearCache].
 Future<int> clearCache() => MediaPicker.instance.clearCache();
 
-/// Prunes cached files by age and/or total size. See [MediaPicker.pruneCache].
+/// Prunes cached files by age, total size, or both. See
+/// [MediaPicker.pruneCache].
 Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) =>
     MediaPicker.instance.pruneCache(maxAge: maxAge, maxBytes: maxBytes);
 
@@ -476,10 +482,11 @@ Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) =>
 Future<bool> saveToGallery(PickedAsset asset) =>
     MediaPicker.instance.saveToGallery(asset);
 
-/// Dismisses the active picker/camera. See [MediaPicker.cancelActivePicker].
+/// Dismisses the active picker or camera. See
+/// [MediaPicker.cancelActivePicker].
 Future<bool> cancelActivePicker() => MediaPicker.instance.cancelActivePicker();
 
-/// Progress events for the current/last pick or capture. See
+/// Progress events for the current or last pick or capture. See
 /// [MediaPicker.progress].
 Stream<PickProgress> get progress => MediaPicker.instance.progress;
 

@@ -1,10 +1,10 @@
 /// High-performance media picker for Flutter on every platform.
 ///
 /// Pick photos and videos from the system library or capture them with the
-/// camera. Native platforms (Android, iOS, macOS, Windows, Linux) use Nitro FFI
-/// and the OS system pickers; web uses browser file/camera inputs with canvas
-/// encoding. All processing happens off the UI isolate/thread where the
-/// platform allows.
+/// camera on Android, iOS, macOS, Windows, Linux, and Web. Native platforms use
+/// Nitro FFI and the system pickers. Web uses browser file inputs and canvas
+/// encoding. Native processing runs off the UI thread where the platform
+/// allows.
 ///
 /// ```dart
 /// final caps = await MediaPicker.instance.capabilities;
