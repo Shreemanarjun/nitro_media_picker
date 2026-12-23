@@ -371,6 +371,10 @@ class MediaPickerCapabilities {
   /// files (passthrough copies always keep the original bytes).
   final bool supportsExifWrite;
 
+  /// [MediaPicker.saveToGallery] can copy an asset into the system gallery or
+  /// photo library.
+  final bool supportsSaveToGallery;
+
   const MediaPickerCapabilities({
     required this.platform,
     required this.canPick,
@@ -385,6 +389,7 @@ class MediaPickerCapabilities {
     required this.supportsPendingResult,
     required this.supportsExif,
     required this.supportsExifWrite,
+    required this.supportsSaveToGallery,
   });
 
   /// Nothing works. Used by the test fake and by unsupported hosts.
@@ -402,6 +407,7 @@ class MediaPickerCapabilities {
     supportsPendingResult: false,
     supportsExif: false,
     supportsExifWrite: false,
+    supportsSaveToGallery: false,
   );
 
   @override
@@ -420,7 +426,8 @@ class MediaPickerCapabilities {
           other.supportsVideoTrimming == supportsVideoTrimming &&
           other.supportsPendingResult == supportsPendingResult &&
           other.supportsExif == supportsExif &&
-          other.supportsExifWrite == supportsExifWrite;
+          other.supportsExifWrite == supportsExifWrite &&
+          other.supportsSaveToGallery == supportsSaveToGallery;
 
   @override
   int get hashCode => Object.hash(
@@ -437,6 +444,7 @@ class MediaPickerCapabilities {
     supportsPendingResult,
     supportsExif,
     supportsExifWrite,
+    supportsSaveToGallery,
   );
 
   @override
@@ -450,7 +458,8 @@ class MediaPickerCapabilities {
       'supportsVideoThumbnails: $supportsVideoThumbnails, '
       'supportsVideoTrimming: $supportsVideoTrimming, '
       'supportsPendingResult: $supportsPendingResult, '
-      'supportsExif: $supportsExif, supportsExifWrite: $supportsExifWrite)';
+      'supportsExif: $supportsExif, supportsExifWrite: $supportsExifWrite, '
+      'supportsSaveToGallery: $supportsSaveToGallery)';
 }
 
 /// Typed EXIF/GPS metadata normalised across every platform.
@@ -913,6 +922,91 @@ class PickCancelToken {
   void cancel() {
     if (!_completer.isCompleted) _completer.complete();
   }
+}
+
+/// Stage of a pick/capture reported by [MediaPicker.progress].
+enum PickStage {
+  /// The OS picker or camera UI is open and waiting for the user.
+  opening,
+
+  /// Chosen items are being decoded/copied/processed.
+  processing,
+
+  /// The operation finished (see `PickResult`).
+  completed,
+
+  /// The user dismissed the picker/camera.
+  canceled,
+
+  /// The operation failed.
+  failed;
+
+  static PickStage fromRaw(int raw) => switch (raw) {
+    1 => PickStage.processing,
+    2 => PickStage.completed,
+    3 => PickStage.canceled,
+    4 => PickStage.failed,
+    _ => PickStage.opening,
+  };
+}
+
+/// Progress event for the current/last pick or capture.
+class PickProgress {
+  final PickStage stage;
+
+  /// Items processed so far (during [PickStage.processing]).
+  final int completed;
+
+  /// Total items being processed; 0 while the picker is still open.
+  final int total;
+
+  const PickProgress({required this.stage, this.completed = 0, this.total = 0});
+
+  /// `completed / total` clamped to 0..1 (0 when [total] is 0).
+  double get fraction =>
+      total <= 0 ? 0 : (completed / total).clamp(0, 1).toDouble();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PickProgress &&
+          other.stage == stage &&
+          other.completed == completed &&
+          other.total == total;
+
+  @override
+  int get hashCode => Object.hash(stage, completed, total);
+
+  @override
+  String toString() => 'PickProgress(${stage.name}, $completed/$total)';
+}
+
+/// Result of [MediaPicker.pruneCache].
+class CachePruneResult {
+  /// Number of cached files removed.
+  final int removedFiles;
+
+  /// Bytes reclaimed by removing those files.
+  final int freedBytes;
+
+  const CachePruneResult({
+    required this.removedFiles,
+    required this.freedBytes,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CachePruneResult &&
+          other.removedFiles == removedFiles &&
+          other.freedBytes == freedBytes;
+
+  @override
+  int get hashCode => Object.hash(removedFiles, freedBytes);
+
+  @override
+  String toString() =>
+      'CachePruneResult(removedFiles: $removedFiles, freedBytes: $freedBytes)';
 }
 
 /// The single error type thrown by this package.

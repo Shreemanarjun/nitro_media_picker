@@ -10,12 +10,18 @@ import android.provider.MediaStore
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.withContext
 import nitro.nitro_media_picker_module.HybridNitroMediaPickerSpec
+import nitro.nitro_media_picker_module.NativeCachePruneResult
 import nitro.nitro_media_picker_module.NativeCameraDevice
 import nitro.nitro_media_picker_module.NativeCapabilities
 import nitro.nitro_media_picker_module.NativeCaptureOptions
 import nitro.nitro_media_picker_module.NativeMediaKind
 import nitro.nitro_media_picker_module.NativePickerOptions
+import nitro.nitro_media_picker_module.NativeProgress
 import nitro.nitro_media_picker_module.PickedMedia
 import org.json.JSONObject
 import java.io.File
@@ -48,7 +54,21 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         supportsPendingResult = true,
         supportsExif = true,
         supportsExifWrite = true,
+        supportsSaveToGallery = true,
     )
+
+    private val _onProgress = MutableSharedFlow<NativeProgress>(extraBufferCapacity = 16)
+    override val onProgress: Flow<NativeProgress> = _onProgress
+
+    private fun emitProgress(stage: Int, completed: Int = 0, total: Int = 0) {
+        _onProgress.tryEmit(
+            NativeProgress(
+                stage = stage.toLong(),
+                completed = completed.toLong(),
+                total = total.toLong(),
+            )
+        )
+    }
 
     private fun isCameraAvailable(): Boolean {
         val context = PickerCoordinator.contextOrNull() ?: return false
@@ -60,6 +80,7 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
     override suspend fun pickMedia(options: NativePickerOptions): List<PickedMedia> {
         val context = PickerCoordinator.requireContext()
         if (!PickerCoordinator.tryAcquire()) throw busyError()
+        emitProgress(0)
         try {
             val activity = PickerCoordinator.requireActivity()
             val intent = buildPickIntent(context, options)
@@ -68,10 +89,24 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 .put("options", MediaProcessor.optionsToJson(options))
                 .toString()
             val result = PickerCoordinator.launchPick(activity, intent, request)
-            if (result.resultCode != Activity.RESULT_OK) return emptyList()
+            if (result.resultCode != Activity.RESULT_OK) {
+                emitProgress(3)
+                return emptyList()
+            }
             val uris = extractUris(result.data)
-            if (uris.isEmpty()) return emptyList()
-            return MediaProcessor.processUris(context, uris, options)
+            if (uris.isEmpty()) {
+                emitProgress(3)
+                return emptyList()
+            }
+            emitProgress(1, 0, uris.size)
+            val media = MediaProcessor.processUris(context, uris, options) { done, total ->
+                emitProgress(1, done, total)
+            }
+            emitProgress(2, media.size, uris.size)
+            return media
+        } catch (e: Throwable) {
+            emitProgress(4)
+            throw e
         } finally {
             PickerCoordinator.clearPendingRequest()
             PickerCoordinator.release()
@@ -81,6 +116,7 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
     override suspend fun captureMedia(options: NativeCaptureOptions): List<PickedMedia> {
         val context = PickerCoordinator.requireContext()
         if (!PickerCoordinator.tryAcquire()) throw busyError()
+        emitProgress(0)
         try {
             val activity = PickerCoordinator.requireActivity()
             ensureCameraPermissionIfDeclared(context, activity)
@@ -115,16 +151,24 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 val result = PickerCoordinator.launchCapture(activity, intent, request)
                 if (result.resultCode != Activity.RESULT_OK) {
                     outFile.delete()
+                    emitProgress(3)
                     return emptyList()
                 }
                 if (!outFile.exists() || outFile.length() == 0L) {
                     outFile.delete()
+                    emitProgress(3)
                     return emptyList()
                 }
-                return listOf(MediaProcessor.processFile(context, outFile.absolutePath, pickOptions))
+                emitProgress(1, 0, 1)
+                val media = listOf(MediaProcessor.processFile(context, outFile.absolutePath, pickOptions))
+                emitProgress(2, 1, 1)
+                return media
             } finally {
                 outFile.delete()
             }
+        } catch (e: Throwable) {
+            emitProgress(4)
+            throw e
         } finally {
             PickerCoordinator.clearPendingRequest()
             PickerCoordinator.release()
@@ -145,16 +189,51 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         return MediaProcessor.clearCache(PickerCoordinator.requireContext())
     }
 
+    override suspend fun pruneCache(maxAgeMs: Long, maxBytes: Long): NativeCachePruneResult {
+        val (removed, freed) = MediaProcessor.pruneCache(
+            PickerCoordinator.requireContext(),
+            maxAgeMs,
+            maxBytes,
+        )
+        return NativeCachePruneResult(removedFiles = removed, freedBytes = freed)
+    }
+
+    override suspend fun saveToGallery(path: String): Boolean {
+        return withContext(Dispatchers.IO) {
+            MediaProcessor.saveToGallery(PickerCoordinator.requireContext(), path)
+        }
+    }
+
+    override suspend fun cancelActivePicker(): Boolean {
+        return PickerCoordinator.cancelActivePicker()
+    }
+
     override suspend fun processEncodedImage(
         data: ByteArray,
         fileExtension: String,
         options: NativePickerOptions,
     ): PickedMedia {
-        return MediaProcessor.processEncodedImage(PickerCoordinator.requireContext(), data, fileExtension, options)
+        emitProgress(1, 0, 1)
+        return try {
+            val result = MediaProcessor.processEncodedImage(PickerCoordinator.requireContext(), data, fileExtension, options)
+            emitProgress(2, 1, 1)
+            result
+        } catch (e: Throwable) {
+            emitProgress(4)
+            throw e
+        }
     }
 
     override suspend fun processFile(path: String, options: NativePickerOptions): PickedMedia {
-        return MediaProcessor.processFile(PickerCoordinator.requireContext(), path, options)
+        emitProgress(1, 0, 1)
+        return try {
+            val result = MediaProcessor.processFile(PickerCoordinator.requireContext(), path, options)
+            emitProgress(2, 1, 1)
+            result
+        } catch (e: Throwable) {
+            emitProgress(4)
+            throw e
+        }
     }
 
     // MARK: - Intents

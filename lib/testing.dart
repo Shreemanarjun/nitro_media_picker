@@ -5,6 +5,7 @@
 /// `debugSetMediaPickerPlatform`.
 library;
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'src/models.dart';
@@ -28,6 +29,9 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
     this.hasPendingPickValue = false,
     this.thumbnailResult,
     this.clearCacheResult = 0,
+    this.pruneResult = const CachePruneResult(removedFiles: 0, freedBytes: 0),
+    this.saveToGalleryResult = true,
+    this.cancelResult = true,
     this.processedAsset,
     this.uriError,
   });
@@ -53,6 +57,15 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   /// Returned by [clearCache].
   int clearCacheResult;
 
+  /// Returned by [pruneCache].
+  CachePruneResult pruneResult;
+
+  /// Returned by [saveToGallery].
+  bool saveToGalleryResult;
+
+  /// Returned by [cancelActivePicker].
+  bool cancelResult;
+
   /// Overrides the asset returned by [processFile]/[processUri]/[processBytes].
   PickedAsset? processedAsset;
 
@@ -76,6 +89,15 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   final List<PickedAsset> thumbnailAssets = [];
   int? lastThumbnailMaxDimension;
   int? lastThumbnailTimeMs;
+  Duration? lastPruneMaxAge;
+  int? lastPruneMaxBytes;
+  final List<PickedAsset> galleryAssets = [];
+  int cancelActivePickerCalls = 0;
+  final StreamController<PickProgress> _progressController =
+      StreamController<PickProgress>.broadcast();
+
+  /// Pushes a progress event to [progress] listeners.
+  void emitProgress(PickProgress event) => _progressController.add(event);
 
   /// A ready-made image asset backed by a byte reader.
   static PickedAsset fakeAsset({
@@ -135,6 +157,28 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
 
   @override
   Future<int> clearCache() async => clearCacheResult;
+
+  @override
+  Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) async {
+    lastPruneMaxAge = maxAge;
+    lastPruneMaxBytes = maxBytes;
+    return pruneResult;
+  }
+
+  @override
+  Stream<PickProgress> get progress => _progressController.stream;
+
+  @override
+  Future<bool> saveToGallery(PickedAsset asset) async {
+    galleryAssets.add(asset);
+    return saveToGalleryResult;
+  }
+
+  @override
+  Future<bool> cancelActivePicker() async {
+    cancelActivePickerCalls += 1;
+    return cancelResult;
+  }
 
   @override
   Future<void> deleteAsset(PickedAsset asset) async {

@@ -302,6 +302,30 @@ internal object PickerCoordinator {
      * Non-blocking check used by getPendingResult() to tell "no pending pick"
      * apart from "a pick was canceled" (both have no media).
      */
+    /**
+     * Asks the system picker/camera activity to close. Best effort: external
+     * activities may ignore it. Returns true when a pick/capture was waiting.
+     */
+    fun cancelActivePicker(): Boolean {
+        val activity: Activity
+        val requestCode: Int
+        synchronized(lock) {
+            activity = currentActivity ?: return false
+            requestCode = when {
+                pendingPick != null -> REQ_PICK
+                pendingCapture != null -> REQ_CAPTURE
+                else -> return false
+            }
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                activity.finishActivity(requestCode)
+            } catch (_: Exception) {
+            }
+        }
+        return true
+    }
+
     fun hasPendingRequest(): Boolean {
         synchronized(lock) { if (pendingResultWaiter != null) return true }
         if (readPendingRequest() != null) return true

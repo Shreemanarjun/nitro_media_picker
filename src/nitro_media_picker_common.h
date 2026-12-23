@@ -65,6 +65,13 @@ inline void postInt64(int64_t port, int64_t value) {
     Dart_PostCObject_DL(port, &obj);
 }
 
+inline void postBool(int64_t port, bool value) {
+    Dart_CObject obj;
+    obj.type = Dart_CObject_kBool;
+    obj.value.as_bool = value;
+    Dart_PostCObject_DL(port, &obj);
+}
+
 inline void postOwnedBlob(int64_t port, uint8_t* blob) {
     if (blob == nullptr) {
         postNull(port);
@@ -118,6 +125,7 @@ inline NativeCapabilities makeCapabilities(bool canCapture, bool supportsExif) {
     c.supportsPendingResult = false;
     c.supportsExif = supportsExif;
     c.supportsExifWrite = false;
+    c.supportsSaveToGallery = false;
     return c;
 }
 
@@ -214,6 +222,73 @@ inline int64_t clearCache() {
         if (fs::remove(entry.path(), rmEc)) removed++;
     }
     return removed;
+}
+
+/// Removes files older than maxAgeMs, then the oldest files until the cache
+/// is at most maxBytes bytes. 0 skips a limit. Returns (removed, freedBytes).
+inline std::pair<int64_t, int64_t> pruneCacheDir(int64_t maxAgeMs, int64_t maxBytes) {
+    struct Entry {
+        fs::path path;
+        fs::file_time_type mtime;
+        int64_t size;
+    };
+    std::error_code ec;
+    const fs::path dir = cacheDir();
+    if (!fs::exists(dir, ec)) return {0, 0};
+    const auto now = fs::file_time_type::clock::now();
+    std::vector<Entry> entries;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        std::error_code fe;
+        if (!entry.is_regular_file(fe)) continue;
+        std::error_code te;
+        const auto mtime = fs::last_write_time(entry.path(), te);
+        entries.push_back(Entry{entry.path(), te ? fs::file_time_type::min() : mtime, fileSize(entry.path())});
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
+    int64_t removed = 0;
+    int64_t freed = 0;
+    std::vector<Entry> remaining;
+    for (const auto& e : entries) {
+        bool expired = false;
+        if (maxAgeMs > 0) {
+            const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.mtime).count();
+            expired = ageMs > maxAgeMs;
+        }
+        if (expired) {
+            std::error_code rmEc;
+            if (fs::remove(e.path, rmEc)) {
+                removed++;
+                freed += e.size;
+            }
+        } else {
+            remaining.push_back(e);
+        }
+    }
+    // -1 means no byte limit; 0 removes everything.
+    if (maxBytes >= 0) {
+        int64_t total = 0;
+        for (const auto& e : remaining) total += e.size;
+        for (const auto& e : remaining) {
+            if (total <= maxBytes) break;
+            std::error_code rmEc;
+            if (fs::remove(e.path, rmEc)) {
+                removed++;
+                freed += e.size;
+                total -= e.size;
+            }
+        }
+    }
+    return {removed, freed};
+}
+
+inline void postCachePruneResult(int64_t port, int64_t removedFiles, int64_t freedBytes) {
+    NativeCachePruneResult result;
+    result.removedFiles = removedFiles;
+    result.freedBytes = freedBytes;
+    NitroRecordWriter w;
+    result.encodeInto(w);
+    postRecord(port, w);
 }
 
 // ── MIME / extension mapping ───────────────────────────────────────────────

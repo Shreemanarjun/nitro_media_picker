@@ -200,6 +200,7 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
       supportsPendingResult: c.supportsPendingResult,
       supportsExif: c.supportsExif,
       supportsExifWrite: c.supportsExifWrite,
+      supportsSaveToGallery: c.supportsSaveToGallery,
     );
   });
 
@@ -243,6 +244,46 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
   @override
   Future<int> clearCache() =>
       _guard(() => NitroMediaPicker.instance.clearCache());
+
+  @override
+  Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) =>
+      _guard(() async {
+        final result = await NitroMediaPicker.instance.pruneCache(
+          maxAge?.inMilliseconds ?? 0,
+          // Native uses -1 for "no byte limit"; 0 is a real cap (remove all).
+          maxBytes ?? -1,
+        );
+        return CachePruneResult(
+          removedFiles: result.removedFiles,
+          freedBytes: result.freedBytes,
+        );
+      });
+
+  @override
+  Future<bool> saveToGallery(PickedAsset asset) => _guard(() async {
+    final path = asset.path;
+    if (path == null) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.unsupportedOperation,
+        'This asset has no local file path',
+      );
+    }
+    return NitroMediaPicker.instance.saveToGallery(path);
+  });
+
+  @override
+  Future<bool> cancelActivePicker() =>
+      _guard(() => NitroMediaPicker.instance.cancelActivePicker());
+
+  @override
+  Stream<PickProgress> get progress =>
+      NitroMediaPicker.instance.onProgress().map(
+        (p) => PickProgress(
+          stage: PickStage.fromRaw(p.stage.toInt()),
+          completed: p.completed.toInt(),
+          total: p.total.toInt(),
+        ),
+      );
 
   @override
   Future<void> deleteAsset(PickedAsset asset) async {

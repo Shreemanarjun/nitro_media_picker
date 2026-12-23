@@ -16,6 +16,13 @@
 - `MediaPickerException.cause` carries the original platform exception.
 - `package:nitro_media_picker/testing.dart` with `FakeMediaPickerPlatform` for injectable tests.
 - Web file-input cancel fallback (window focus) for browsers without the `cancel` event; web EXIF parser now returns real rational doubles instead of millisecond-rounded ints.
+- Cache pruning: `pruneCache({maxAge, maxBytes})` returning `CachePruneResult(removedFiles, freedBytes)` on every backend (age first, then oldest files until the byte cap; `maxBytes: 0` clears everything).
+- `saveToGallery(asset)` on Android (MediaStore insert into Pictures/Videos; pending flag on API 29+, write-permission check below 10) with `supportsSaveToGallery` capability flag.
+- Progress stream: `MediaPicker.progress` (`PickProgress` with `PickStage.opening/processing/completed/canceled/failed`, completed/total counts and `fraction`) emitted from native (Kotlin/Apple/C++) and Web backends; per-item counts during picking and during `processBytes`/`processFile`/`processUri`.
+- Native picker cancellation: `cancelActivePicker()` dismisses the active picker/camera on Android (`finishActivity`), iOS (`PHPickerViewController`/`UIImagePickerController` dismiss with one-shot continuation guards) and macOS (`NSOpenPanel.cancel` / camera window cancel); `PickCancelToken` also requests it. Returns `false` on Windows/Linux/Web.
+- Android process-death recovery test script `tool/android_process_death_test.sh` (seeds persisted result, launches a fresh process and verifies recovery through logcat) and fixture-based large-image memory-budget test (6000x5000 JPEG → 3000x2500 on Android).
+- Tag-triggered `.github/workflows/release.yml` (version check, tests, pub.dev publish with `PUB_CREDENTIALS`, GitHub release) and Android CI step for the process-death script.
+- Example assets `test_clip.mp4` and `large_6000x5000.jpg` for video/large-image integration tests.
 - GitHub Actions CI matrix (analyze/unit, web dart2js+dart2wasm, macOS, iOS simulator, Android emulator, Linux, Windows, publish dry run).
 - Example video fixture + `test_driver/integration_test.dart` for web integration runs.
 

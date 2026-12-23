@@ -3,6 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 import AVFoundation
 import ImageIO
+import Combine
 
 /// macOS implementation of HybridNitroMediaPickerProtocol.
 ///
@@ -12,6 +13,16 @@ import ImageIO
 public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @unchecked Sendable {
     private let busy = MPBusyLock()
     private var activeCamera: MacCameraController?
+    private let progressSubject = PassthroughSubject<NativeProgress, Never>()
+    private var activeCancel: (() -> Void)?
+
+    public var onProgress: AnyPublisher<NativeProgress, Never> {
+        progressSubject.eraseToAnyPublisher()
+    }
+
+    private func emitProgress(_ stage: Int64, _ completed: Int64 = 0, _ total: Int64 = 0) {
+        progressSubject.send(NativeProgress(stage: stage, completed: completed, total: total))
+    }
 
     // MARK: - Capabilities
 
@@ -29,7 +40,8 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             supportsVideoTrimming: true,
             supportsPendingResult: false,
             supportsExif: true,
-            supportsExifWrite: true
+            supportsExifWrite: true,
+            supportsSaveToGallery: false
         )
     }
 
@@ -46,7 +58,22 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
         }
         defer { busy.release() }
+        emitProgress(0)
+        do {
+            let media = try await pickMediaImpl(options: options)
+            if media.isEmpty {
+                emitProgress(3)
+            } else {
+                emitProgress(2, Int64(media.count), Int64(media.count))
+            }
+            return media
+        } catch {
+            emitProgress(4)
+            throw error
+        }
+    }
 
+    private func pickMediaImpl(options: NativePickerOptions) async throws -> [PickedMedia] {
         let urls: [URL] = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.main.async {
                 let panel = NSOpenPanel()
@@ -71,12 +98,16 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
                 panel.title = options.allowVideos && !options.allowImages ? "Choose a video" :
                     (options.allowImages && !options.allowVideos ? "Choose a photo" : "Choose media")
                 NSApp.activate(ignoringOtherApps: true)
-                panel.begin { response in
+                panel.begin { [weak self] response in
+                    self?.activeCancel = nil
                     if response == .OK {
                         cont.resume(returning: panel.urls)
                     } else {
                         cont.resume(returning: [])
                     }
+                }
+                self.activeCancel = { [weak panel] in
+                    panel?.cancel(nil)
                 }
             }
         }
@@ -87,7 +118,13 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             selected = Array(selected.prefix(Int(options.selectionLimit)))
         }
 
-        return try await mpProcessConcurrently(selected) { url in
+        emitProgress(1, 0, Int64(selected.count))
+        return try await mpProcessConcurrently(
+            selected,
+            onProgress: { [weak self] done, total in
+                self?.emitProgress(1, Int64(done), Int64(total))
+            }
+        ) { url in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let ext = url.pathExtension.lowercased()
@@ -114,7 +151,22 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             throw MPErrors.make("E_BUSY", "A picker or camera from nitro_media_picker is already open")
         }
         defer { busy.release() }
+        emitProgress(0)
+        do {
+            let media = try await captureMediaImpl(options: options)
+            if media.isEmpty {
+                emitProgress(3)
+            } else {
+                emitProgress(2, Int64(media.count), Int64(media.count))
+            }
+            return media
+        } catch {
+            emitProgress(4)
+            throw error
+        }
+    }
 
+    private func captureMediaImpl(options: NativeCaptureOptions) async throws -> [PickedMedia] {
         guard isCameraAvailable() else {
             throw MPErrors.make("E_CAMERA_UNAVAILABLE", "This Mac has no camera available for capture")
         }
@@ -135,23 +187,34 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             DispatchQueue.main.async {
                 let controller = MacCameraController()
                 self.activeCamera = controller
-                controller.start(
-                    kind: options.kind,
-                    camera: options.camera,
-                    maxDurationSeconds: options.maxDurationSeconds
-                ) { url, error in
-                    self.activeCamera = nil
+                var didComplete = false
+                let finish: (URL?, Error?) -> Void = { [weak self] url, error in
+                    if didComplete { return }
+                    didComplete = true
+                    self?.activeCancel = nil
+                    self?.activeCamera = nil
                     if let error = error {
                         cont.resume(throwing: error)
                     } else {
                         cont.resume(returning: url)
                     }
                 }
+                self.activeCancel = { [weak controller] in
+                    controller?.cancel()
+                }
+                controller.start(
+                    kind: options.kind,
+                    camera: options.camera,
+                    maxDurationSeconds: options.maxDurationSeconds
+                ) { url, error in
+                    finish(url, error)
+                }
             }
         }
         guard let url = capturedURL else { return [] }
 
         defer { try? FileManager.default.removeItem(at: url) }
+        emitProgress(1, 0, 1)
         let pickOptions = NativePickerOptions(
             allowImages: options.kind == .image,
             allowVideos: options.kind == .video,
@@ -188,13 +251,65 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
         return try MPCache.clear()
     }
 
+    public func pruneCache(maxAgeMs: Int64, maxBytes: Int64) async throws -> NativeCachePruneResult {
+        let result = try MPCache.prune(maxAgeMs: maxAgeMs, maxBytes: maxBytes)
+        return NativeCachePruneResult(removedFiles: result.removed, freedBytes: result.freed)
+    }
+
+    public func saveToGallery(path: String) async throws -> Bool {
+        throw MPErrors.make(
+            "E_UNSUPPORTED_OPERATION",
+            "Saving directly to the photo library is not supported on macOS yet; use saveAsset to copy the file"
+        )
+    }
+
+    public func cancelActivePicker() async throws -> Bool {
+        if Thread.isMainThread {
+            guard let cancel = activeCancel else { return false }
+            activeCancel = nil
+            cancel()
+            return true
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.main.async {
+                if let cancel = self.activeCancel {
+                    self.activeCancel = nil
+                    cancel()
+                    cont.resume(returning: true)
+                } else {
+                    cont.resume(returning: false)
+                }
+            }
+        }
+    }
+
     // MARK: - Processing hooks
 
     public func processEncodedImage(data: Data, fileExtension: String, options: NativePickerOptions) async throws -> PickedMedia {
-        return try MPImageProcessor.processEncoded(data: data, fileExtension: fileExtension, options: options)
+        emitProgress(1, 0, 1)
+        do {
+            let result = try MPImageProcessor.processEncoded(data: data, fileExtension: fileExtension, options: options)
+            emitProgress(2, 1, 1)
+            return result
+        } catch {
+            emitProgress(4)
+            throw error
+        }
     }
 
     public func processFile(path: String, options: NativePickerOptions) async throws -> PickedMedia {
+        emitProgress(1, 0, 1)
+        do {
+            let result = try await processFileImpl(path: path, options: options)
+            emitProgress(2, 1, 1)
+            return result
+        } catch {
+            emitProgress(4)
+            throw error
+        }
+    }
+
+    private func processFileImpl(path: String, options: NativePickerOptions) async throws -> PickedMedia {
         let url = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: path) else {
             throw MPErrors.make("E_PROCESSING_FAILED", "File not found: \(path)")
@@ -377,6 +492,12 @@ private final class MacCameraController: NSObject, AVCapturePhotoCaptureDelegate
 
     @objc private func onCancel() {
         finish(nil, nil)
+    }
+
+    func cancel() {
+        if !finished {
+            finish(nil, nil)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

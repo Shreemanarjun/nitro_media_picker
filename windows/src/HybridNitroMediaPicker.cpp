@@ -486,20 +486,31 @@ public:
         mmp::postCapabilities(dartPort, mmp::makeCapabilities(false, true));
     }
 
+    void emitProgress(int64_t stage, int64_t completed = 0, int64_t total = 0) {
+        NativeProgress p;
+        p.stage = stage;
+        p.completed = completed;
+        p.total = total;
+        emit_onProgress(p.toNativeBuffer());
+    }
+
     bool hasPendingRequest() override { return false; }
 
     void pickMedia(NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
-        std::thread([options, err, dartPort]() {
+        std::thread([this, options, err, dartPort]() {
+            emitProgress(0);
             try {
                 std::vector<std::string> paths = showOpenDialog(options);
                 if (paths.empty()) {
+                    emitProgress(3);
                     mmp::postPickedList(dartPort, {});
                     return;
                 }
                 if (options.selectionLimit > 0 && (int64_t)paths.size() > options.selectionLimit) {
                     paths.resize((size_t)options.selectionLimit);
                 }
+                emitProgress(1, 0, (int64_t)paths.size());
                 ComInit com(COINIT_MULTITHREADED);
                 ComPtr<IWICImagingFactory> factory;
                 if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -507,11 +518,15 @@ public:
                     throw std::runtime_error("E_PROCESSING_FAILED: Could not create the image factory");
                 }
                 auto results = processPickedPaths(paths, options, factory.Get());
+                emitProgress(1, (int64_t)results.size(), (int64_t)paths.size());
+                emitProgress(2, (int64_t)results.size(), (int64_t)paths.size());
                 mmp::postPickedList(dartPort, results);
             } catch (const std::exception& e) {
+                emitProgress(4);
                 mmp::reportException(err, e.what());
                 mmp::postNull(dartPort);
             } catch (...) {
+                emitProgress(4);
                 mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while picking media");
                 mmp::postNull(dartPort);
             }
@@ -519,6 +534,8 @@ public:
     }
 
     void captureMedia(NitroCppBuffer, NitroError* err, int64_t dartPort) override {
+        emitProgress(0);
+        emitProgress(4);
         mmp::reportError(err, "E_CAMERA_UNAVAILABLE", kCameraUnavailable);
         mmp::postNull(dartPort);
     }
@@ -530,6 +547,25 @@ public:
     void videoThumbnail(const std::string&, int64_t, int64_t, NitroError* err, int64_t dartPort) override {
         mmp::reportError(err, "E_UNSUPPORTED_OPERATION", "Video thumbnails are not supported on this platform");
         mmp::postNull(dartPort);
+    }
+
+    void pruneCache(int64_t maxAgeMs, int64_t maxBytes, NitroError* err, int64_t dartPort) override {
+        try {
+            const auto result = mmp::pruneCacheDir(maxAgeMs, maxBytes);
+            mmp::postCachePruneResult(dartPort, result.first, result.second);
+        } catch (const std::exception& e) {
+            mmp::reportException(err, e.what());
+            mmp::postNull(dartPort);
+        }
+    }
+
+    void saveToGallery(const std::string&, NitroError* err, int64_t dartPort) override {
+        mmp::reportError(err, "E_UNSUPPORTED_OPERATION", "Saving to the gallery is not supported on this platform");
+        mmp::postBool(dartPort, false);
+    }
+
+    void cancelActivePicker(NitroError*, int64_t dartPort) override {
+        mmp::postBool(dartPort, false);
     }
 
     void clearCache(NitroError* err, int64_t dartPort) override {
@@ -546,7 +582,8 @@ public:
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
         std::vector<uint8_t> bytes(data, data + dataLength);
         const std::string ext = mmp::normalizeExt(fileExtension);
-        std::thread([bytes = std::move(bytes), ext, options, err, dartPort]() {
+        std::thread([this, bytes = std::move(bytes), ext, options, err, dartPort]() {
+            emitProgress(1, 0, 1);
             try {
                 ComInit com(COINIT_MULTITHREADED);
                 ComPtr<IWICImagingFactory> factory;
@@ -571,11 +608,14 @@ public:
                 frame->GetMetadataQueryReader(&reader);
                 PickedMedia result = processWicImage(factory.Get(), frame.Get(), reader.Get(), ext,
                                                      mmp::mimeForExt(ext), nullptr, &bytes, options);
+                emitProgress(2, 1, 1);
                 mmp::postPicked(dartPort, result);
             } catch (const std::exception& e) {
+                emitProgress(4);
                 mmp::reportException(err, e.what());
                 mmp::postNull(dartPort);
             } catch (...) {
+                emitProgress(4);
                 mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while processing image");
                 mmp::postNull(dartPort);
             }
@@ -584,7 +624,8 @@ public:
 
     void processFile(const std::string& path, NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
-        std::thread([path, options, err, dartPort]() {
+        std::thread([this, path, options, err, dartPort]() {
+            emitProgress(1, 0, 1);
             try {
                 const fs::path filePath = fs::path(path);
                 std::error_code ec;
@@ -604,11 +645,14 @@ public:
                     }
                     result = processImageFile(factory.Get(), filePath, options);
                 }
+                emitProgress(2, 1, 1);
                 mmp::postPicked(dartPort, result);
             } catch (const std::exception& e) {
+                emitProgress(4);
                 mmp::reportException(err, e.what());
                 mmp::postNull(dartPort);
             } catch (...) {
+                emitProgress(4);
                 mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while processing file");
                 mmp::postNull(dartPort);
             }

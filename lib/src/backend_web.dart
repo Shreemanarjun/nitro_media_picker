@@ -12,7 +12,13 @@ import 'platform.dart';
 /// plus browser-native decode, resize and encode (OffscreenCanvas).
 MediaPickerPlatform createPlatform() => WebMediaPickerPlatform();
 
-final Set<String> _objectUrls = <String>{};
+class _TrackedBlob {
+  _TrackedBlob({required this.created, required this.size});
+  final DateTime created;
+  final int size;
+}
+
+final Map<String, _TrackedBlob> _objectUrls = <String, _TrackedBlob>{};
 int _counter = 0;
 
 MediaPickerException _err(String code, String message) =>
@@ -73,8 +79,15 @@ String _extensionForMime(String mime, {String fallback = 'bin'}) {
 
 String _registerUrl(web.Blob blob) {
   final url = web.URL.createObjectURL(blob);
-  _objectUrls.add(url);
+  _objectUrls[url] = _TrackedBlob(created: DateTime.now(), size: blob.size);
   return url;
+}
+
+void _revokeUrl(String url) {
+  _objectUrls.remove(url);
+  try {
+    web.URL.revokeObjectURL(url);
+  } catch (_) {}
 }
 
 Future<Uint8List> _bytesOf(web.Blob blob) async {
@@ -418,9 +431,20 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
     supportsExif: true,
     // Canvas re-encoding strips metadata; passthrough keeps original bytes.
     supportsExifWrite: false,
+    supportsSaveToGallery: false,
   );
 
   static bool _busy = false;
+  final StreamController<PickProgress> _progressController =
+      StreamController<PickProgress>.broadcast();
+
+  void _emitProgress(PickStage stage, [int completed = 0, int total = 0]) {
+    if (!_progressController.isClosed) {
+      _progressController.add(
+        PickProgress(stage: stage, completed: completed, total: total),
+      );
+    }
+  }
 
   Future<T> _exclusive<T>(Future<T> Function() run) async {
     if (_busy) {
@@ -441,55 +465,77 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
   Future<MediaPickerCapabilities> capabilities() async => _capabilities;
 
   @override
+  Stream<PickProgress> get progress => _progressController.stream;
+
+  @override
   Future<PickResult> pickMedia(PickMediaOptions options) =>
       _exclusive(() async {
-        final accept = _acceptFor(options.mediaKinds);
-        final files = await _showFileInput(
-          accept: accept,
-          multiple: options.selectionLimit != 1,
-        );
-        if (files.isEmpty) return const PickResult.canceled();
-        var selected = files;
-        final limit = options.selectionLimit;
-        if (limit != null && files.length > limit) {
-          selected = files.take(limit).toList();
-        }
-        final assets = <PickedAsset>[];
-        for (final file in selected) {
-          final mime =
-              file.type.isEmpty
-                  ? _mimeForExtension(file.name.split('.').last)
-                  : file.type;
-          final kind =
-              mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
-          if (!options.mediaKinds.contains(kind)) {
-            throw _err(
-              MediaPickerErrorCode.unsupportedMedia,
-              'Picked item is not one of the requested media kinds',
-            );
-          }
-          assets.add(
-            await _assetFromBlob(
-              file,
-              fileName: file.name,
-              kind: kind,
-              options: options.processing,
-            ),
+        _emitProgress(PickStage.opening);
+        try {
+          final accept = _acceptFor(options.mediaKinds);
+          final files = await _showFileInput(
+            accept: accept,
+            multiple: options.selectionLimit != 1,
           );
+          if (files.isEmpty) {
+            _emitProgress(PickStage.canceled);
+            return const PickResult.canceled();
+          }
+          var selected = files;
+          final limit = options.selectionLimit;
+          if (limit != null && files.length > limit) {
+            selected = files.take(limit).toList();
+          }
+          _emitProgress(PickStage.processing, 0, selected.length);
+          final assets = <PickedAsset>[];
+          for (final file in selected) {
+            final mime =
+                file.type.isEmpty
+                    ? _mimeForExtension(file.name.split('.').last)
+                    : file.type;
+            final kind =
+                mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
+            if (!options.mediaKinds.contains(kind)) {
+              throw _err(
+                MediaPickerErrorCode.unsupportedMedia,
+                'Picked item is not one of the requested media kinds',
+              );
+            }
+            assets.add(
+              await _assetFromBlob(
+                file,
+                fileName: file.name,
+                kind: kind,
+                options: options.processing,
+              ),
+            );
+            _emitProgress(PickStage.processing, assets.length, selected.length);
+          }
+          _emitProgress(PickStage.completed, assets.length, selected.length);
+          return PickResult.picked(assets);
+        } catch (_) {
+          _emitProgress(PickStage.failed);
+          rethrow;
         }
-        return PickResult.picked(assets);
       });
 
   @override
-  Future<PickResult> captureMedia(CaptureMediaOptions options) => _exclusive(
-    () async {
+  Future<PickResult> captureMedia(
+    CaptureMediaOptions options,
+  ) => _exclusive(() async {
+    _emitProgress(PickStage.opening);
+    try {
       final accept = options.kind == MediaKind.video ? 'video/*' : 'image/*';
       final files = await _showFileInput(
         accept: accept,
         multiple: false,
         capture: options.camera == CameraDevice.front ? 'user' : 'environment',
       );
-      if (files.isEmpty) return const PickResult.canceled();
+      if (files.isEmpty) {
+        _emitProgress(PickStage.canceled);
+        return const PickResult.canceled();
+      }
+      _emitProgress(PickStage.processing, 0, 1);
       final file = files.first;
       final asset = await _assetFromBlob(
         file,
@@ -497,9 +543,13 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
         kind: options.kind,
         options: options.processing,
       );
+      _emitProgress(PickStage.completed, 1, 1);
       return PickResult.picked([asset]);
-    },
-  );
+    } catch (_) {
+      _emitProgress(PickStage.failed);
+      rethrow;
+    }
+  });
 
   @override
   bool get hasPendingPick => false;
@@ -509,24 +559,65 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
 
   @override
   Future<int> clearCache() async {
-    final urls = _objectUrls.toList();
+    final urls = _objectUrls.keys.toList();
     for (final url in urls) {
-      try {
-        web.URL.revokeObjectURL(url);
-      } catch (_) {}
+      _revokeUrl(url);
     }
-    _objectUrls.clear();
     return urls.length;
   }
 
   @override
+  Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) async {
+    final entries =
+        _objectUrls.entries.toList()
+          ..sort((a, b) => a.value.created.compareTo(b.value.created));
+    var removed = 0;
+    var freed = 0;
+    final cutoff = maxAge == null ? null : DateTime.now().subtract(maxAge);
+    final remaining = <MapEntry<String, _TrackedBlob>>[];
+    for (final entry in entries) {
+      if (cutoff != null && entry.value.created.isBefore(cutoff)) {
+        freed += entry.value.size;
+        removed += 1;
+        _revokeUrl(entry.key);
+      } else {
+        remaining.add(entry);
+      }
+    }
+    var remainingBytes = remaining.fold<int>(
+      0,
+      (sum, entry) => sum + entry.value.size,
+    );
+    if (maxBytes != null) {
+      for (final entry in remaining) {
+        if (remainingBytes <= maxBytes) break;
+        remainingBytes -= entry.value.size;
+        freed += entry.value.size;
+        removed += 1;
+        _revokeUrl(entry.key);
+      }
+    }
+    return CachePruneResult(removedFiles: removed, freedBytes: freed);
+  }
+
+  @override
   Future<void> deleteAsset(PickedAsset asset) async {
-    if (_objectUrls.remove(asset.uri)) {
-      try {
-        web.URL.revokeObjectURL(asset.uri);
-      } catch (_) {}
+    if (_objectUrls.containsKey(asset.uri)) {
+      _revokeUrl(asset.uri);
     }
   }
+
+  @override
+  Future<bool> saveToGallery(PickedAsset asset) async {
+    throw _err(
+      MediaPickerErrorCode.unsupportedOperation,
+      'Saving to the gallery is not supported on web; use saveAsset to '
+      'download the file instead',
+    );
+  }
+
+  @override
+  Future<bool> cancelActivePicker() async => false;
 
   @override
   Future<void> saveAsset(PickedAsset asset, {String? path}) async {
@@ -557,6 +648,21 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
 
   @override
   Future<PickedAsset> processUri(
+    String uri,
+    MediaProcessingOptions options,
+  ) async {
+    _emitProgress(PickStage.processing, 0, 1);
+    try {
+      final asset = await _processUri(uri, options);
+      _emitProgress(PickStage.completed, 1, 1);
+      return asset;
+    } catch (_) {
+      _emitProgress(PickStage.failed);
+      rethrow;
+    }
+  }
+
+  Future<PickedAsset> _processUri(
     String uri,
     MediaProcessingOptions options,
   ) async {
@@ -599,6 +705,22 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
 
   @override
   Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    MediaProcessingOptions options,
+  ) async {
+    _emitProgress(PickStage.processing, 0, 1);
+    try {
+      final asset = await _processBytes(data, fileExtension, options);
+      _emitProgress(PickStage.completed, 1, 1);
+      return asset;
+    } catch (_) {
+      _emitProgress(PickStage.failed);
+      rethrow;
+    }
+  }
+
+  Future<PickedAsset> _processBytes(
     Uint8List data,
     String fileExtension,
     MediaProcessingOptions options,

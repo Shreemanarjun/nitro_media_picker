@@ -30,6 +30,7 @@ class NativeCapabilities {
   final bool supportsPendingResult;
   final bool supportsExif;
   final bool supportsExifWrite;
+  final bool supportsSaveToGallery;
 
   const NativeCapabilities({
     required this.canPick,
@@ -44,6 +45,7 @@ class NativeCapabilities {
     required this.supportsPendingResult,
     required this.supportsExif,
     required this.supportsExifWrite,
+    required this.supportsSaveToGallery,
   });
 }
 
@@ -108,6 +110,35 @@ class NativeCaptureOptions {
     required this.format,
     required this.includeExif,
     required this.maxVideoDurationMs,
+  });
+}
+
+/// Result of pruning the package cache.
+@HybridRecord()
+class NativeCachePruneResult {
+  final int removedFiles;
+  final int freedBytes;
+
+  const NativeCachePruneResult({
+    required this.removedFiles,
+    required this.freedBytes,
+  });
+}
+
+/// Progress event emitted while a pick/capture is running.
+///
+/// [stage]: 0 = picker opening, 1 = processing, 2 = completed, 3 = canceled,
+/// 4 = failed. [completed]/[total] count processed assets for stage 1.
+@HybridRecord()
+class NativeProgress {
+  final int stage;
+  final int completed;
+  final int total;
+
+  const NativeProgress({
+    required this.stage,
+    required this.completed,
+    required this.total,
   });
 }
 
@@ -182,6 +213,24 @@ abstract class NitroMediaPicker extends HybridObject {
   /// number of files removed.
   @nitroNativeAsync
   Future<int> clearCache();
+
+  /// Removes cached files older than [maxAgeMs] and then the oldest remaining
+  /// files until the cache is at most [maxBytes] bytes. Pass 0 to skip a limit.
+  @nitroNativeAsync
+  Future<NativeCachePruneResult> pruneCache(int maxAgeMs, int maxBytes);
+
+  /// Saves the file at [path] into the system gallery/photo library.
+  @nitroNativeAsync
+  Future<bool> saveToGallery(String path);
+
+  /// Dismisses the picker/camera opened by this package in this process.
+  /// Returns true when an active picker was asked to close.
+  @nitroNativeAsync
+  Future<bool> cancelActivePicker();
+
+  /// Emits progress for the current/last pick or capture.
+  @NitroStream(backpressure: Backpressure.dropLatest)
+  Stream<NativeProgress> onProgress();
 
   /// Writes a JPEG thumbnail of the video at [path] at [timeMs] (clamped to
   /// the duration), at most [maxDimension] pixels on its longest side, and

@@ -33,9 +33,26 @@ abstract interface class MediaPickerPlatform {
   /// Deletes every file this package wrote and returns how many were removed.
   Future<int> clearCache();
 
+  /// Removes cached files older than [maxAge] and then the oldest remaining
+  /// files until the cache is at most [maxBytes] bytes. At least one limit must
+  /// be set.
+  Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes});
+
   /// Deletes one asset written by this package. Assets already handed out
   /// become unreadable; deleting twice is a no-op.
   Future<void> deleteAsset(PickedAsset asset);
+
+  /// Copies [asset] into the system gallery/photo library. Returns true when
+  /// the platform saved it. Only available where
+  /// [MediaPickerCapabilities.supportsSaveToGallery] is true.
+  Future<bool> saveToGallery(PickedAsset asset);
+
+  /// Dismisses the picker/camera opened by this package in this process.
+  /// Returns true when an active picker was asked to close.
+  Future<bool> cancelActivePicker();
+
+  /// Progress events for the current/last pick or capture.
+  Stream<PickProgress> get progress;
 
   /// Saves a copy of [asset]: native copies it to [path] (required there),
   /// web triggers a browser download named after the asset.

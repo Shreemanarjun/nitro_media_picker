@@ -76,6 +76,7 @@ void main() {
       expect(caps.supportsPendingResult, isFalse);
       expect(caps.supportsExif, isTrue);
       expect(caps.supportsExifWrite, isFalse);
+      expect(caps.supportsSaveToGallery, isFalse);
       expect(platform.hasPendingPick, isFalse);
       expect(await platform.takePendingResult(Duration.zero), isNull);
     },
@@ -387,6 +388,107 @@ void main() {
     } finally {
       web.URL.revokeObjectURL(url);
     }
+  });
+
+  test('pruneCache enforces maxAge and maxBytes on tracked blobs', () async {
+    await platform.clearCache();
+    final png = await _encodeCanvas(50, 50, 'image/png');
+    final a = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+    final b = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    expect(b.fileSize, greaterThan(0));
+    // Only the older blob is expired.
+    final byAge = await platform.pruneCache(
+      maxAge: const Duration(milliseconds: 12),
+    );
+    expect(byAge.removedFiles, 1);
+    expect(byAge.freedBytes, a.fileSize);
+    expect(await platform.clearCache(), 1);
+
+    // Size cap: create two assets and keep only the newest within the cap.
+    await platform.clearCache();
+    final fresh = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    final newer = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final bySize = await platform.pruneCache(maxBytes: newer.fileSize);
+    expect(bySize.removedFiles, 1);
+    expect(bySize.freedBytes, fresh.fileSize);
+    expect(await platform.clearCache(), 1);
+
+    // maxBytes: 0 removes everything and reports freed bytes.
+    final all = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final empty = await platform.pruneCache(maxBytes: 0);
+    expect(empty.removedFiles, 1);
+    expect(empty.freedBytes, all.fileSize);
+    expect(await platform.clearCache(), 0);
+  });
+
+  test('web rejects saveToGallery and cannot cancel the file dialog', () async {
+    final png = await _encodeCanvas(10, 10, 'image/png');
+    final asset = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(),
+    );
+    await expectLater(
+      platform.saveToGallery(asset),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.unsupportedOperation,
+        ),
+      ),
+    );
+    expect(await platform.cancelActivePicker(), isFalse);
+    await platform.deleteAsset(asset);
+  });
+
+  test('MediaPicker pruneCache validates through the web facade', () async {
+    final picker = MediaPicker(platform: WebMediaPickerPlatform());
+    await expectLater(
+      picker.pruneCache(),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.invalidOptions,
+        ),
+      ),
+    );
+    await expectLater(
+      picker.pruneCache(maxBytes: -5),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.invalidOptions,
+        ),
+      ),
+    );
+    final result = await picker.pruneCache(maxBytes: 0);
+    expect(result.removedFiles, greaterThanOrEqualTo(0));
+    expect(result.freedBytes, greaterThanOrEqualTo(0));
   });
 
   test(

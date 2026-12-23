@@ -1,5 +1,6 @@
 package dev.shreeman.nitro_media_picker
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,7 +10,9 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.os.Build
+import android.os.Environment
 import android.net.Uri
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +69,100 @@ internal object MediaProcessor {
             if (file.delete()) removed++
         }
         return removed
+    }
+
+    /**
+     * Prunes cached files: first those older than [maxAgeMs], then the oldest
+     * remaining files until the cache is at most [maxBytes] bytes. A limit of
+     * 0 means "no limit". Returns (removedFiles, freedBytes).
+     */
+    fun pruneCache(context: Context, maxAgeMs: Long, maxBytes: Long): Pair<Long, Long> {
+        val dir = File(context.cacheDir, "nitro_media_picker")
+        if (!dir.exists()) return 0L to 0L
+        val files = dir.listFiles()?.filter { it.isFile } ?: return 0L to 0L
+        val now = System.currentTimeMillis()
+        var removed = 0L
+        var freed = 0L
+        val remaining = ArrayList<File>()
+        for (file in files) {
+            val expired = maxAgeMs > 0 && now - file.lastModified() > maxAgeMs
+            if (expired) {
+                val size = file.length()
+                if (file.delete()) {
+                    removed++
+                    freed += size
+                }
+            } else {
+                remaining.add(file)
+            }
+        }
+        // -1 means no byte limit; 0 removes everything.
+        if (maxBytes >= 0) {
+            remaining.sortBy { it.lastModified() }
+            var total = remaining.sumOf { it.length() }
+            for (file in remaining) {
+                if (total <= maxBytes) break
+                val size = file.length()
+                if (file.delete()) {
+                    removed++
+                    freed += size
+                    total -= size
+                }
+            }
+        }
+        return removed to freed
+    }
+
+    /** Copies [path] into MediaStore Pictures/Videos. */
+    fun saveToGallery(context: Context, path: String): Boolean {
+        val file = File(path)
+        if (!file.exists()) throw err("E_PROCESSING_FAILED", "File not found: $path")
+        val ext = file.extension.lowercase()
+        val isVideo = isVideoExt(ext)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            throw err("E_PERMISSION_DENIED", "WRITE_EXTERNAL_STORAGE is required to save to the gallery below Android 10")
+        }
+        val resolver = context.contentResolver
+        val fallbackExt = if (isVideo) "mp4" else "jpg"
+        val outExt = ext.ifEmpty { fallbackExt }
+        var mime = mimeFromExt(outExt)
+        if (mime == "application/octet-stream") mime = if (isVideo) "video/mp4" else "image/jpeg"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "nitro_media_picker_${System.currentTimeMillis()}.$outExt")
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES,
+                )
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+        val collection = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val uri = resolver.insert(collection, values)
+            ?: throw err("E_PROCESSING_FAILED", "Could not create a gallery entry")
+        try {
+            val stream = resolver.openOutputStream(uri)
+                ?: throw err("E_PROCESSING_FAILED", "Could not open the gallery output stream")
+            stream.use { out ->
+                FileInputStream(file).use { input -> input.copyTo(out) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            }
+            return true
+        } catch (e: Exception) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            if (e is IllegalStateException) throw e
+            throw err("E_PROCESSING_FAILED", "Could not save to gallery: ${e.message}")
+        }
     }
 
     fun normalizeExt(ext: String): String = when (ext.lowercase()) {
@@ -787,12 +884,22 @@ internal object MediaProcessor {
         return processImageBytes(context, bytes, ext, mime, options)
     }
 
-    suspend fun processUris(context: Context, uris: List<Uri>, options: NativePickerOptions): List<PickedMedia> =
+    suspend fun processUris(
+        context: Context,
+        uris: List<Uri>,
+        options: NativePickerOptions,
+        onProgress: ((Int, Int) -> Unit)? = null,
+    ): List<PickedMedia> =
         coroutineScope {
             val semaphore = Semaphore(3)
+            val done = java.util.concurrent.atomic.AtomicInteger(0)
             uris.map { uri ->
                 async(Dispatchers.IO) {
-                    semaphore.withPermit { processUri(context, uri, options) }
+                    semaphore.withPermit {
+                        val media = processUri(context, uri, options)
+                        onProgress?.invoke(done.incrementAndGet(), uris.size)
+                        media
+                    }
                 }
             }.awaitAll()
         }

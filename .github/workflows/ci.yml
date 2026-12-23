@@ -148,7 +148,9 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: cd example && flutter test integration_test/media_picker_test.dart -d emulator-5554 -r expanded
+          script: |
+            cd example && flutter test integration_test/media_picker_test.dart -d emulator-5554 -r expanded
+            cd .. && bash tool/android_process_death_test.sh emulator-5554
 
   linux:
     name: Linux (desktop build + integration)

@@ -108,6 +108,7 @@ void main() {
       caps.supportsExifWrite,
       Platform.isMacOS || Platform.isIOS || Platform.isAndroid,
     );
+    expect(caps.supportsSaveToGallery, Platform.isAndroid);
     expect(caps.supportsOrderedSelection, Platform.isIOS);
     // Cached on second read.
     expect(await MediaPicker.instance.capabilities, same(caps));
@@ -549,6 +550,110 @@ void main() {
     expect(File(saved).existsSync(), isTrue);
   });
 
+  testWidgets('pruneCache enforces size limits and frees cache files', (
+    tester,
+  ) async {
+    await clearCache();
+    final png = await makePng(64, 64);
+    final a = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final b = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final bySize = await pruneCache(maxBytes: b.fileSize);
+    expect(bySize.removedFiles, 1);
+    expect(bySize.freedBytes, a.fileSize);
+    expect(File(a.path!).existsSync(), isFalse);
+    expect(File(b.path!).existsSync(), isTrue);
+
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final byAge = await pruneCache(maxAge: const Duration(milliseconds: 25));
+    expect(byAge.removedFiles, 1);
+    expect(byAge.freedBytes, b.fileSize);
+    expect(await clearCache(), 0);
+
+    // maxBytes: 0 clears everything and reports reclaimed bytes.
+    final c = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final all = await pruneCache(maxBytes: 0);
+    expect(all.removedFiles, 1);
+    expect(all.freedBytes, c.fileSize);
+    expect(await clearCache(), 0);
+
+    await expectLater(
+      pruneCache(),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.invalidOptions,
+        ),
+      ),
+    );
+  });
+
+  testWidgets('saveToGallery matches the reported capability', (tester) async {
+    final caps = await MediaPicker.instance.capabilities;
+    final png = await makePng(48, 48);
+    final asset = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    if (caps.supportsSaveToGallery) {
+      expect(await saveToGallery(asset), isTrue);
+    } else {
+      await expectLater(
+        saveToGallery(asset),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+    }
+  });
+
+  testWidgets('progress stream reports processing and completion', (
+    tester,
+  ) async {
+    expect(await cancelActivePicker(), isFalse);
+    final events = <PickProgress>[];
+    final sub = progress.listen(events.add);
+    final png = await makePng(32, 24);
+    await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    // Give the native stream a moment to deliver queued events.
+    for (
+      var i = 0;
+      i < 20 && !events.any((e) => e.stage == PickStage.completed);
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    await sub.cancel();
+    expect(
+      events.map((e) => e.stage),
+      containsAllInOrder([PickStage.processing, PickStage.completed]),
+    );
+    expect(events.last.total, 1);
+    expect(events.last.completed, 1);
+  });
+
   testWidgets(
     'generateThumbnail downscales images and cleans up its temp file',
     (tester) async {
@@ -634,6 +739,25 @@ void main() {
     }
   });
 
+  testWidgets('large images stay within the Android bitmap budget', (
+    tester,
+  ) async {
+    if (!Platform.isAndroid) return;
+    final data = await rootBundle.load('assets/large_6000x5000.jpg');
+    final bytes = data.buffer.asUint8List();
+    final asset = await processBytes(
+      bytes,
+      'jpg',
+      const MediaProcessingOptions(format: OutputFormat.jpeg, quality: 0.85),
+    );
+    // 30 MP source exceeds the 24 MP decoded-bitmap budget, so the decoder
+    // sub-samples to 3000x2500 instead of allocating a full ARGB bitmap.
+    expect(asset.width, 3000);
+    expect(asset.height, 2500);
+    expect(File(asset.path!).lengthSync(), asset.fileSize);
+    expect(asset.fileSize, greaterThan(0));
+  });
+
   testWidgets('pending result is null without a pending pick', (tester) async {
     final sw = Stopwatch()..start();
     expect(
@@ -683,6 +807,7 @@ class _RecordingPlatform implements MediaPickerPlatform {
         supportsPendingResult: false,
         supportsExif: false,
         supportsExifWrite: false,
+        supportsSaveToGallery: false,
       );
 
   @override
@@ -714,6 +839,21 @@ class _RecordingPlatform implements MediaPickerPlatform {
 
   @override
   Future<int> clearCache() async => 0;
+
+  @override
+  Future<CachePruneResult> pruneCache({
+    Duration? maxAge,
+    int? maxBytes,
+  }) async => const CachePruneResult(removedFiles: 0, freedBytes: 0);
+
+  @override
+  Future<bool> saveToGallery(PickedAsset asset) async => false;
+
+  @override
+  Future<bool> cancelActivePicker() async => false;
+
+  @override
+  Stream<PickProgress> get progress => const Stream<PickProgress>.empty();
 
   @override
   Future<void> deleteAsset(PickedAsset asset) async {}

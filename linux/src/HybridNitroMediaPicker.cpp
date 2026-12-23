@@ -342,7 +342,17 @@ struct PickJob {
     NativePickerOptions options;
     NitroError* err;
     int64_t port;
+    HybridNitroMediaPicker* owner;
 };
+
+void emitProgress(HybridNitroMediaPicker* owner, int64_t stage, int64_t completed = 0, int64_t total = 0) {
+    if (owner == nullptr) return;
+    NativeProgress p;
+    p.stage = stage;
+    p.completed = completed;
+    p.total = total;
+    owner->emit_onProgress(p.toNativeBuffer());
+}
 
 void addExtensionPatterns(GtkFileFilter* filter) {
     static const char* kPatterns[] = {
@@ -356,10 +366,12 @@ void addExtensionPatterns(GtkFileFilter* filter) {
 void processPickedPaths(std::vector<std::string> paths,
                         NativePickerOptions options,
                         NitroError* err,
-                        int64_t port) {
+                        int64_t port,
+                        HybridNitroMediaPicker* owner = nullptr) {
     try {
         std::vector<PickedMedia> results(paths.size());
         std::atomic<size_t> next{0};
+        std::atomic<int64_t> done{0};
         std::mutex errorMutex;
         std::exception_ptr firstError;
         auto worker = [&]() {
@@ -377,6 +389,7 @@ void processPickedPaths(std::vector<std::string> paths,
                         throw std::runtime_error("E_UNSUPPORTED_MEDIA: Picked item is not one of the requested media kinds");
                     }
                     results[index] = video ? processVideoFile(path) : processImageFile(path, options);
+                    emitProgress(owner, 1, done.fetch_add(1) + 1, (int64_t)paths.size());
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(errorMutex);
                     if (!firstError) firstError = std::current_exception();
@@ -389,11 +402,14 @@ void processPickedPaths(std::vector<std::string> paths,
         for (size_t i = 0; i < workerCount; i++) threads.emplace_back(worker);
         for (auto& t : threads) t.join();
         if (firstError) std::rethrow_exception(firstError);
+        emitProgress(owner, 2, (int64_t)results.size(), (int64_t)paths.size());
         mmp::postPickedList(port, results);
     } catch (const std::exception& e) {
+        emitProgress(owner, 4);
         mmp::reportException(err, e.what());
         mmp::postNull(port);
     } catch (...) {
+        emitProgress(owner, 4);
         mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while picking media");
         mmp::postNull(port);
     }
@@ -401,6 +417,7 @@ void processPickedPaths(std::vector<std::string> paths,
 
 gboolean showPickerIdle(gpointer userData) {
     auto* job = static_cast<PickJob*>(userData);
+    emitProgress(job->owner, 0);
     const bool allowImages = job->options.allowImages;
     const bool allowVideos = job->options.allowVideos;
     const char* acceptLabel = "_Open";
@@ -441,6 +458,7 @@ gboolean showPickerIdle(gpointer userData) {
     g_object_unref(chooser);
 
     if (paths.empty()) {
+        emitProgress(job->owner, 3);
         mmp::postPickedList(job->port, {});
         delete job;
         return G_SOURCE_REMOVE;
@@ -451,9 +469,12 @@ gboolean showPickerIdle(gpointer userData) {
     NativePickerOptions options = job->options;
     NitroError* err = job->err;
     const int64_t port = job->port;
+    HybridNitroMediaPicker* owner = job->owner;
+    const int64_t total = (int64_t)paths.size();
     delete job;
-    std::thread([paths = std::move(paths), options, err, port]() {
-        processPickedPaths(paths, options, err, port);
+    std::thread([paths = std::move(paths), options, err, port, owner, total]() {
+        emitProgress(owner, 1, 0, total);
+        processPickedPaths(paths, options, err, port, owner);
     }).detach();
     return G_SOURCE_REMOVE;
 }
@@ -469,11 +490,13 @@ public:
     bool hasPendingRequest() override { return false; }
 
     void pickMedia(NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
-        auto* job = new PickJob{NativePickerOptions::fromNative(optionsBuf), err, dartPort};
+        auto* job = new PickJob{NativePickerOptions::fromNative(optionsBuf), err, dartPort, this};
         g_idle_add(showPickerIdle, job);
     }
 
     void captureMedia(NitroCppBuffer, NitroError* err, int64_t dartPort) override {
+        emitProgress(this, 0);
+        emitProgress(this, 4);
         mmp::reportError(err, "E_CAMERA_UNAVAILABLE", kCameraUnavailable);
         mmp::postNull(dartPort);
     }
@@ -485,6 +508,25 @@ public:
     void videoThumbnail(const std::string&, int64_t, int64_t, NitroError* err, int64_t dartPort) override {
         mmp::reportError(err, "E_UNSUPPORTED_OPERATION", "Video thumbnails are not supported on this platform");
         mmp::postNull(dartPort);
+    }
+
+    void pruneCache(int64_t maxAgeMs, int64_t maxBytes, NitroError* err, int64_t dartPort) override {
+        try {
+            const auto result = mmp::pruneCacheDir(maxAgeMs, maxBytes);
+            mmp::postCachePruneResult(dartPort, result.first, result.second);
+        } catch (const std::exception& e) {
+            mmp::reportException(err, e.what());
+            mmp::postNull(dartPort);
+        }
+    }
+
+    void saveToGallery(const std::string&, NitroError* err, int64_t dartPort) override {
+        mmp::reportError(err, "E_UNSUPPORTED_OPERATION", "Saving to the gallery is not supported on this platform");
+        mmp::postBool(dartPort, false);
+    }
+
+    void cancelActivePicker(NitroError*, int64_t dartPort) override {
+        mmp::postBool(dartPort, false);
     }
 
     void clearCache(NitroError* err, int64_t dartPort) override {
@@ -501,7 +543,9 @@ public:
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
         std::vector<uint8_t> bytes(data, data + dataLength);
         const std::string ext = mmp::normalizeExt(fileExtension);
-        std::thread([bytes = std::move(bytes), ext, options, err, dartPort]() {
+        HybridNitroMediaPicker* owner = this;
+        std::thread([owner, bytes = std::move(bytes), ext, options, err, dartPort]() {
+            emitProgress(owner, 1, 0, 1);
             try {
                 GdkPixbuf* pixbuf = loadPixbufBytes(bytes.data(), bytes.size());
                 if (pixbuf == nullptr) {
@@ -515,11 +559,14 @@ public:
                     throw;
                 }
                 g_object_unref(pixbuf);
+                emitProgress(owner, 2, 1, 1);
                 mmp::postPicked(dartPort, result);
             } catch (const std::exception& e) {
+                emitProgress(owner, 4);
                 mmp::reportException(err, e.what());
                 mmp::postNull(dartPort);
             } catch (...) {
+                emitProgress(owner, 4);
                 mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while processing image");
                 mmp::postNull(dartPort);
             }
@@ -528,7 +575,9 @@ public:
 
     void processFile(const std::string& path, NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
-        std::thread([path, options, err, dartPort]() {
+        HybridNitroMediaPicker* owner = this;
+        std::thread([owner, path, options, err, dartPort]() {
+            emitProgress(owner, 1, 0, 1);
             try {
                 const fs::path filePath = fs::path(path);
                 std::error_code ec;
@@ -542,11 +591,14 @@ public:
                 } else {
                     result = processImageFile(filePath, options);
                 }
+                emitProgress(owner, 2, 1, 1);
                 mmp::postPicked(dartPort, result);
             } catch (const std::exception& e) {
+                emitProgress(owner, 4);
                 mmp::reportException(err, e.what());
                 mmp::postNull(dartPort);
             } catch (...) {
+                emitProgress(owner, 4);
                 mmp::reportError(err, "E_PROCESSING_FAILED", "Unknown error while processing file");
                 mmp::postNull(dartPort);
             }

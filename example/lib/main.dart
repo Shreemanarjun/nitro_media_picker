@@ -88,6 +88,12 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
       });
       // Android can finish a pick after the process was restarted; collect it.
       final pending = await getPendingResult();
+      if (pending != null && pending.hasResult) {
+        debugPrint(
+          'nitro_media_picker recovered: ${pending.assets.length} item(s) '
+          '${pending.assets.map((a) => a.fileName).join(',')}',
+        );
+      }
       if (pending != null && pending.hasResult && mounted) {
         setState(() {
           _assets = pending.assets;

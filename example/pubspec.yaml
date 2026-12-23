@@ -69,6 +69,7 @@ flutter:
 
   assets:
     - assets/test_clip.mp4
+    - assets/large_6000x5000.jpg
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

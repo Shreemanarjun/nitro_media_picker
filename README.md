@@ -79,8 +79,17 @@ final thumb = await generateThumbnail(photo, maxDimension: 256); // JPEG bytes
   (native), `processUri` (native `file://`/paths; web fetches `blob:`/HTTP
   URLs).
 - **Asset management**: `deleteAsset`, `saveAsset` (native copy to a path;
-  web browser download), `clearCache`.
-- **Android process-death recovery** via a non-blocking `getPendingResult()`.
+  web browser download), `clearCache`, `pruneCache` (age and/or total-size
+  limits; returns removed count + freed bytes), and `saveToGallery` on
+  Android (`supportsSaveToGallery`, inserts into MediaStore without storage
+  permissions on API 29+).
+- **Progress and cancellation**: `MediaPicker.progress` stream emits
+  `PickProgress` (`opening`, `processing` with completed/total counts,
+  `completed`, `canceled`, `failed`) on every backend; `cancelActivePicker()`
+  dismisses the active picker/camera on Android, iOS and macOS, and
+  `PickCancelToken` also triggers it.
+- **Android process-death recovery** via a non-blocking `getPendingResult()`;
+  covered by `tool/android_process_death_test.sh`.
 - **Testable** — swap in your own `MediaPickerPlatform` with
   `MediaPicker(platform: ...)` or `debugSetMediaPickerPlatform`, or use the
   ready-made `FakeMediaPickerPlatform` from
@@ -103,6 +112,16 @@ Values below are exactly what `MediaPicker.instance.capabilities` reports.
 | `supportsPendingResult` | ✅ | — | — | — | — | — |
 | `supportsExif` | ✅ (common tags) | ✅ (full groups) | ✅ (full groups) | ✅ (common tags) | — | ✅ (JPEG subset) |
 | `supportsExifWrite` | ✅ (JPEG) | ✅ | ✅ | — | — | — |
+| `supportsSaveToGallery` | ✅ | — | — | — | — | — |
+
+Other platform behaviour:
+
+| Feature | Android | iOS | macOS | Windows | Linux | Web |
+| --- | --- | --- | --- | --- | --- | --- |
+| `progress` events | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `cancelActivePicker()` | ✅ (best effort) | ✅ | ✅ | — (`false`) | — (`false`) | — (`false`) |
+| `clearCache` / `pruneCache` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (blob URLs) |
+| `saveToGallery` | ✅ | — | — | — | — | — |
 
 Notes:
 
@@ -217,7 +236,7 @@ final caps = await MediaPicker.instance.capabilities;
 // caps.platform, canPick, canCapture, supportsVideo, supportsMultiSelect,
 // supportsOrderedSelection, supportsHeicOutput, supportsWebpOutput,
 // supportsVideoThumbnails, supportsVideoTrimming, supportsPendingResult,
-// supportsExif, supportsExifWrite
+// supportsExif, supportsExifWrite, supportsSaveToGallery
 await MediaPicker.instance.refreshCapabilities(); // re-query after cache
 ```
 
@@ -238,10 +257,11 @@ without that encoder.
 Cancellation: `pickWithCancel(options, PickCancelToken())` /
 `captureWithCancel(...)` (top-level `pickMediaWithCancel`,
 `captureMediaWithCancel`) complete the Dart future with `E_CANCELED` when
-`token.cancel()` is called while the picker/camera is open. The OS dialog
-cannot be dismissed programmatically on every platform, so it finishes in the
-background and a new pick before it closes fails with `E_BUSY`. Pre-canceled
-tokens reject before opening anything.
+`token.cancel()` is called while the picker/camera is open, and ask the native
+side to dismiss the dialog via `cancelActivePicker()` (Android, iOS, macOS).
+On Windows/Linux/Web the system dialog cannot be closed programmatically, so
+it finishes in the background and a new pick before it closes fails with
+`E_BUSY`. Pre-canceled tokens reject before opening anything.
 
 Presets: `PickMediaOptions.photo(...)`, `.video(...)`, `.mixed(...)`.
 `MediaProcessingOptions`:
@@ -284,6 +304,20 @@ Returns JPEG thumbnail bytes. Images are downscaled through `processBytes`
   Android process-death recovery; returns `null` elsewhere.
 - `Future<int> clearCache()` — deletes every file this package wrote (Web:
   revokes all object URLs) and returns the count.
+- `Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes})` —
+  removes cached files older than `maxAge`, then the oldest files until the
+  cache is at most `maxBytes` bytes (`maxBytes: 0` removes all and reports
+  freed bytes); returns `removedFiles` and `freedBytes`. At least one limit is
+  required. Web applies the same rules to its tracked blob URLs.
+- `Future<bool> saveToGallery(PickedAsset asset)` — copies the asset into the
+  system gallery/photo library (Android `MediaStore`; throws
+  `E_UNSUPPORTED_OPERATION` where `supportsSaveToGallery` is false).
+- `Future<bool> cancelActivePicker()` — dismisses the active picker/camera
+  (Android/iOS/macOS); returns `false` when none is open or unsupported.
+- `Stream<PickProgress> progress` — `PickProgress(stage, completed, total)`
+  with `PickStage.opening/processing/completed/canceled/failed` and a
+  `fraction` getter; `processing` events report per-item counts (including
+  during `processBytes`/`processFile`/`processUri`).
 - `Future<void> deleteAsset(PickedAsset asset)` — removes one cached asset
   (Web: revokes its object URL); deleting twice is a no-op.
 - `Future<void> saveAsset(PickedAsset asset, {String? path})` — copies the
@@ -402,15 +436,29 @@ The unit suite covers option validation, presets, value semantics,
 pending-result states, thumbnails, asset management, error classification).
 The browser suite runs the real web backend (`OffscreenCanvas`, blob URLs,
 WebP, JPEG EXIF parser, recorded-WebM video thumbnails) in Chrome under both
-dart2js and dart2wasm. The native integration suite (16 tests) exercises
+dart2js and dart2wasm. The native integration suite (20 tests) exercises
 resizing/re-encoding, HEIC/WebP capability gating, EXIF read/write, passthrough
 copy, `processFile`/`processUri`, `generateThumbnail`, video trimming and
-frame extraction, `deleteAsset`/`saveAsset`, `clearCache`, validation and error
-paths through the real Nitro FFI bridge on macOS, iOS and Android.
+frame extraction, `deleteAsset`/`saveAsset`, `clearCache`, `pruneCache`,
+`saveToGallery`, the native `progress` stream, validation and error paths
+through the real Nitro FFI bridge on macOS, iOS and Android. On Android it also
+processes a 30 MP (6000x5000) JPEG fixture and asserts the 96 MB bitmap budget
+downsamples it to 3000x2500, and the process-death recovery path is tested on a
+fresh app process with:
+
+```bash
+tool/android_process_death_test.sh emulator-5554
+```
+
+That script seeds the persisted SharedPreferences result the picker leaves
+after process death, launches the example in a new process and verifies the
+logcat marker `nitro_media_picker recovered: 1 item(s) recovered.jpg`.
 
 CI (`.github/workflows/ci.yml`) runs analysis, unit tests, browser tests,
 macOS/iOS/Android integration suites, Windows and Linux builds, and a pub.dev
-dry run.
+dry run. Tag pushes `v*` trigger `.github/workflows/release.yml`, which checks
+the tag matches `pubspec.yaml`, runs the test suite, publishes to pub.dev
+(requires a `PUB_CREDENTIALS` repository secret) and creates a GitHub release.
 
 ## License
 

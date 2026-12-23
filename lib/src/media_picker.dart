@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'backend_native.dart'
@@ -24,6 +25,7 @@ class MediaPicker {
 
   MediaPickerPlatform _platform;
   MediaPickerCapabilities? _capabilities;
+  Stream<PickProgress>? _progress;
 
   /// The active backend.
   MediaPickerPlatform get platform => _platform;
@@ -44,7 +46,12 @@ class MediaPicker {
   void debugSetPlatform(MediaPickerPlatform? platform) {
     _platform = platform ?? backend.createPlatform();
     _capabilities = null;
+    _progress = null;
   }
+
+  /// Progress events for the current/last pick or capture: opening, per-item
+  /// processing counts, completion, cancellation and failure.
+  Stream<PickProgress> get progress => _progress ??= _platform.progress;
 
   /// Opens the system photo picker.
   ///
@@ -170,8 +177,58 @@ class MediaPicker {
   /// web object URLs stop resolving.
   Future<int> clearCache() => _platform.clearCache();
 
+  /// Removes cached files older than [maxAge] and then the oldest remaining
+  /// files until the cache is at most [maxBytes] bytes.
+  ///
+  /// Pass [maxAge] and/or [maxBytes]; at least one is required. `maxBytes: 0`
+  /// removes every cached file (like [clearCache]) and counts the reclaimed
+  /// bytes. On web both limits apply to the object URLs this package created.
+  Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) async {
+    if (maxAge == null && maxBytes == null) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'pruneCache needs maxAge and/or maxBytes',
+      );
+    }
+    if (maxAge != null && maxAge <= Duration.zero) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'maxAge must be positive',
+      );
+    }
+    if (maxBytes != null && maxBytes < 0) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'maxBytes must be zero or more',
+      );
+    }
+    return _platform.pruneCache(maxAge: maxAge, maxBytes: maxBytes);
+  }
+
   /// Deletes one asset written by this package. Deleting twice is a no-op.
   Future<void> deleteAsset(PickedAsset asset) => _platform.deleteAsset(asset);
+
+  /// Copies [asset] into the system gallery or photo library.
+  ///
+  /// Android only today (`supportsSaveToGallery`): inserts into `MediaStore`
+  /// Pictures/Videos without needing a storage permission on API 29+. Throws
+  /// `E_UNSUPPORTED_OPERATION` elsewhere.
+  Future<bool> saveToGallery(PickedAsset asset) async {
+    final caps = await capabilities;
+    if (!caps.supportsSaveToGallery) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.unsupportedOperation,
+        'Saving to the gallery is not supported on ${caps.platform}',
+      );
+    }
+    return _platform.saveToGallery(asset);
+  }
+
+  /// Dismisses the picker/camera opened by this package in this process.
+  ///
+  /// Works on Android, iOS and macOS; returns false when no picker is active
+  /// or the platform cannot close system dialogs (Windows, Linux, web).
+  Future<bool> cancelActivePicker() => _platform.cancelActivePicker();
 
   /// Saves a copy of [asset].
   ///
@@ -309,7 +366,9 @@ class MediaPicker {
     PickCancelToken? token,
   ) {
     if (token == null) return operation;
-    final canceled = token.whenCanceled.then<PickResult>((_) {
+    final canceled = token.whenCanceled.then<PickResult>((_) async {
+      // Best effort: also ask the native side to dismiss the dialog.
+      unawaited(_platform.cancelActivePicker().catchError((Object _) => false));
       throw const MediaPickerException(
         MediaPickerErrorCode.canceled,
         'The pick was canceled',
@@ -408,6 +467,21 @@ Future<PickResult?> getPendingResult({Duration timeout = Duration.zero}) =>
 
 /// Deletes every cached file (or web object URL). See [MediaPicker.clearCache].
 Future<int> clearCache() => MediaPicker.instance.clearCache();
+
+/// Prunes cached files by age and/or total size. See [MediaPicker.pruneCache].
+Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) =>
+    MediaPicker.instance.pruneCache(maxAge: maxAge, maxBytes: maxBytes);
+
+/// Copies an asset into the system gallery. See [MediaPicker.saveToGallery].
+Future<bool> saveToGallery(PickedAsset asset) =>
+    MediaPicker.instance.saveToGallery(asset);
+
+/// Dismisses the active picker/camera. See [MediaPicker.cancelActivePicker].
+Future<bool> cancelActivePicker() => MediaPicker.instance.cancelActivePicker();
+
+/// Progress events for the current/last pick or capture. See
+/// [MediaPicker.progress].
+Stream<PickProgress> get progress => MediaPicker.instance.progress;
 
 /// Deletes one cached asset. See [MediaPicker.deleteAsset].
 Future<void> deleteAsset(PickedAsset asset) =>

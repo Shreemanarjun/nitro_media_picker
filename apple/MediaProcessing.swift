@@ -175,6 +175,64 @@ enum MPCache {
         }
         return removed
     }
+
+    /// Removes files older than [maxAgeMs] and then the oldest remaining
+    /// files until the cache is at most [maxBytes] bytes. 0 disables a limit.
+    /// Returns (removedFiles, freedBytes).
+    static func prune(maxAgeMs: Int64, maxBytes: Int64) throws -> (removed: Int64, freed: Int64) {
+        let fm = FileManager.default
+        let base = try fm.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        )
+        let dir = base.appendingPathComponent("nitro_media_picker", isDirectory: true)
+        guard fm.fileExists(atPath: dir.path) else { return (0, 0) }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        let items = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))
+        struct Entry {
+            let url: URL
+            let modified: Date
+            let size: Int64
+        }
+        var entries: [Entry] = []
+        for item in items {
+            let values = try? item.resourceValues(forKeys: keys)
+            entries.append(Entry(
+                url: item,
+                modified: values?.contentModificationDate ?? Date.distantPast,
+                size: Int64(values?.fileSize ?? 0)
+            ))
+        }
+        entries.sort { $0.modified < $1.modified }
+        var removed: Int64 = 0
+        var freed: Int64 = 0
+        var remaining: [Entry] = []
+        let cutoff = maxAgeMs > 0 ? Date().addingTimeInterval(-Double(maxAgeMs) / 1000.0) : nil
+        for entry in entries {
+            if let cutoff = cutoff, entry.modified < cutoff {
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    removed += 1
+                    freed += entry.size
+                }
+            } else {
+                remaining.append(entry)
+            }
+        }
+        if maxBytes >= 0 {
+            var total = remaining.reduce(Int64(0)) { $0 + $1.size }
+            for entry in remaining {
+                if total <= maxBytes { break }
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    removed += 1
+                    freed += entry.size
+                    total -= entry.size
+                }
+            }
+        }
+        return (removed, freed)
+    }
 }
 
 enum MPImageProcessor {
@@ -554,12 +612,14 @@ enum MPVideoProcessor {
 func mpProcessConcurrently<Item>(
     _ items: [Item],
     maxConcurrent: Int = 3,
+    onProgress: ((Int, Int) -> Void)? = nil,
     _ work: @escaping (Item) async throws -> PickedMedia
 ) async throws -> [PickedMedia] {
     guard !items.isEmpty else { return [] }
     var results = [PickedMedia?](repeating: nil, count: items.count)
     let width = max(1, maxConcurrent)
     var start = 0
+    var completed = 0
     while start < items.count {
         let end = min(start + width, items.count)
         try await withThrowingTaskGroup(of: (Int, PickedMedia).self) { group in
@@ -572,6 +632,8 @@ func mpProcessConcurrently<Item>(
             }
             for try await (index, media) in group {
                 results[index] = media
+                completed += 1
+                onProgress?(completed, items.count)
             }
         }
         start = end

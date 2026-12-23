@@ -19,6 +19,7 @@ const _allCaps = MediaPickerCapabilities(
   supportsPendingResult: true,
   supportsExif: true,
   supportsExifWrite: true,
+  supportsSaveToGallery: true,
 );
 
 MediaPickerCapabilities _caps({
@@ -33,6 +34,7 @@ MediaPickerCapabilities _caps({
   bool supportsOrderedSelection = false,
   bool supportsExif = true,
   bool supportsExifWrite = false,
+  bool supportsSaveToGallery = false,
   String platform = 'test',
 }) => MediaPickerCapabilities(
   platform: platform,
@@ -48,6 +50,7 @@ MediaPickerCapabilities _caps({
   supportsPendingResult: supportsPendingResult,
   supportsExif: supportsExif,
   supportsExifWrite: supportsExifWrite,
+  supportsSaveToGallery: supportsSaveToGallery,
 );
 
 PickedAsset _asset(String name, {MediaKind kind = MediaKind.image}) =>
@@ -349,6 +352,7 @@ void main() {
         supportsPendingResult: true,
         supportsExif: true,
         supportsExifWrite: true,
+        supportsSaveToGallery: true,
       );
       expect(capsA, capsB);
       expect(capsA.hashCode, capsB.hashCode);
@@ -1146,6 +1150,8 @@ void main() {
               ),
             ),
           );
+          await Future<void>.delayed(Duration.zero);
+          expect(fake.cancelActivePickerCalls, 1);
           // The native call finishes later; its result (or error) is ignored.
           fake.pickCompleter!.completeError('late failure');
           await Future<void>.delayed(Duration.zero);
@@ -1218,6 +1224,148 @@ void main() {
       );
     });
 
+    test('pruneCache validates its limits and delegates', () async {
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _allCaps,
+        pruneResult: const CachePruneResult(removedFiles: 2, freedBytes: 4096),
+      );
+      final picker = MediaPicker(platform: fake);
+      final result = await picker.pruneCache(
+        maxAge: const Duration(hours: 1),
+        maxBytes: 1024,
+      );
+      expect(result.removedFiles, 2);
+      expect(result.freedBytes, 4096);
+      expect(fake.lastPruneMaxAge, const Duration(hours: 1));
+      expect(fake.lastPruneMaxBytes, 1024);
+      const expected = CachePruneResult(removedFiles: 2, freedBytes: 4096);
+      expect(result, expected);
+      expect(result.hashCode, expected.hashCode);
+      expect(result.toString(), contains('removedFiles: 2'));
+
+      await picker.pruneCache(maxBytes: 0);
+      expect(fake.lastPruneMaxAge, isNull);
+      expect(fake.lastPruneMaxBytes, 0);
+
+      for (final run in <Future<Object?> Function()>[
+        () => picker.pruneCache(),
+        () => picker.pruneCache(maxAge: Duration.zero),
+        () => picker.pruneCache(maxAge: const Duration(seconds: -1)),
+        () => picker.pruneCache(maxBytes: -1),
+      ]) {
+        await expectLater(
+          run(),
+          throwsA(
+            isA<MediaPickerException>().having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.invalidOptions,
+            ),
+          ),
+        );
+      }
+    });
+
+    test('saveToGallery is gated by the platform capability', () async {
+      final asset = _asset('a.jpg');
+      final unsupported = FakeMediaPickerPlatform(capabilitiesValue: _caps());
+      await expectLater(
+        MediaPicker(platform: unsupported).saveToGallery(asset),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+      expect(unsupported.galleryAssets, isEmpty);
+
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _caps(supportsSaveToGallery: true),
+        saveToGalleryResult: true,
+      );
+      final picker = MediaPicker(platform: fake);
+      expect(await picker.saveToGallery(asset), isTrue);
+      expect(fake.galleryAssets.single, same(asset));
+
+      fake.saveToGalleryResult = false;
+      expect(await picker.saveToGallery(asset), isFalse);
+    });
+
+    test(
+      'progress exposes backend events and resets with the platform',
+      () async {
+        final fake = FakeMediaPickerPlatform(capabilitiesValue: _allCaps);
+        final picker = MediaPicker(platform: fake);
+        final events = <PickProgress>[];
+        final sub = picker.progress.listen(events.add);
+        fake.emitProgress(const PickProgress(stage: PickStage.opening));
+        fake.emitProgress(
+          const PickProgress(
+            stage: PickStage.processing,
+            completed: 1,
+            total: 2,
+          ),
+        );
+        fake.emitProgress(
+          const PickProgress(
+            stage: PickStage.completed,
+            completed: 2,
+            total: 2,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(events.map((e) => e.stage), [
+          PickStage.opening,
+          PickStage.processing,
+          PickStage.completed,
+        ]);
+        expect(events[1].fraction, 0.5);
+        expect(events[0].fraction, 0);
+        const completed = PickProgress(
+          stage: PickStage.completed,
+          completed: 2,
+          total: 2,
+        );
+        expect(
+          completed,
+          const PickProgress(
+            stage: PickStage.completed,
+            completed: 2,
+            total: 2,
+          ),
+        );
+        expect(
+          const PickProgress(stage: PickStage.failed).toString(),
+          contains('failed'),
+        );
+        expect(PickStage.fromRaw(0), PickStage.opening);
+        expect(PickStage.fromRaw(1), PickStage.processing);
+        expect(PickStage.fromRaw(2), PickStage.completed);
+        expect(PickStage.fromRaw(3), PickStage.canceled);
+        expect(PickStage.fromRaw(4), PickStage.failed);
+        expect(PickStage.fromRaw(99), PickStage.opening);
+
+        final other = FakeMediaPickerPlatform(capabilitiesValue: _allCaps);
+        picker.debugSetPlatform(other);
+        expect(picker.platform, same(other));
+        await sub.cancel();
+      },
+    );
+
+    test('cancelActivePicker delegates to the backend', () async {
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _allCaps,
+        cancelResult: true,
+      );
+      final picker = MediaPicker(platform: fake);
+      expect(await picker.cancelActivePicker(), isTrue);
+      expect(fake.cancelActivePickerCalls, 1);
+      fake.cancelResult = false;
+      expect(await picker.cancelActivePicker(), isFalse);
+    });
+
     test('top-level functions route through the default instance', () async {
       final fake = FakeMediaPickerPlatform(
         capabilitiesValue: _allCaps,
@@ -1247,6 +1395,18 @@ void main() {
         await generateThumbnail(_asset('clip.mp4', kind: MediaKind.video)),
         [4, 5],
       );
+
+      fake.pruneResult = const CachePruneResult(removedFiles: 1, freedBytes: 9);
+      expect((await pruneCache(maxBytes: 10)).removedFiles, 1);
+      fake.saveToGalleryResult = true;
+      expect(await saveToGallery(asset), isTrue);
+      expect(await cancelActivePicker(), isTrue);
+      final events = <PickProgress>[];
+      final sub = progress.listen(events.add);
+      fake.emitProgress(const PickProgress(stage: PickStage.opening));
+      await Future<void>.delayed(Duration.zero);
+      expect(events.single.stage, PickStage.opening);
+      await sub.cancel();
     });
   });
 }
