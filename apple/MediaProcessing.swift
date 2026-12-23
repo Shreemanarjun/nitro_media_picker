@@ -288,6 +288,8 @@ enum MPImageProcessor {
             outUTI = "public.png"; outExt = "png"
         case .heic:
             outUTI = "public.heic"; outExt = "heic"
+        case .webp:
+            throw MPErrors.make("E_UNSUPPORTED_FORMAT", "WebP output is not supported on Apple platforms")
         case .original:
             if sourceUTI == "public.jpeg" {
                 outUTI = "public.jpeg"; outExt = "jpg"
@@ -418,7 +420,7 @@ enum MPVideoProcessor {
         return (abs(Int64(rect.width.rounded())), abs(Int64(rect.height.rounded())))
     }
 
-    static func copyAndInspect(url: URL, assetId: String = "") async throws -> PickedMedia {
+    static func copyAndInspect(url: URL, assetId: String = "", maxDurationMs: Int64 = 0) async throws -> PickedMedia {
         let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
         let dest = try MPCache.uniqueURL(extension: ext)
         do {
@@ -426,20 +428,124 @@ enum MPVideoProcessor {
         } catch {
             throw MPErrors.make("E_PROCESSING_FAILED", "Could not copy video: \(error.localizedDescription)")
         }
-        let meta = await inspect(url)
+        var finalURL = dest
+        var finalExt = ext
+        if maxDurationMs > 0 {
+            let initial = await inspect(dest)
+            if Int64(initial.durationMs) > maxDurationMs {
+                let trimmed = try await trim(url: dest, maxDurationMs: maxDurationMs)
+                try? FileManager.default.removeItem(at: dest)
+                finalURL = trimmed
+                finalExt = trimmed.pathExtension.isEmpty ? "mp4" : trimmed.pathExtension.lowercased()
+            }
+        }
+        let meta = await inspect(finalURL)
         return PickedMedia(
-            path: dest.path,
-            uri: dest.absoluteString,
+            path: finalURL.path,
+            uri: finalURL.absoluteString,
             kind: .video,
-            mimeType: MPKinds.mime(forExtension: ext),
+            mimeType: MPKinds.mime(forExtension: finalExt),
             width: meta.width,
             height: meta.height,
-            fileSize: MPCache.fileSize(dest),
-            fileName: dest.lastPathComponent,
+            fileSize: MPCache.fileSize(finalURL),
+            fileName: finalURL.lastPathComponent,
             durationMs: meta.durationMs,
             assetId: assetId,
             exifJson: ""
         )
+    }
+
+    /// Trims a video to at most [maxDurationMs] milliseconds. Tries a
+    /// passthrough export first (no re-encode) and falls back to a compatible
+    /// re-encode when the container/codec cannot be remuxed.
+    static func trim(url: URL, maxDurationMs: Int64) async throws -> URL {
+        let asset = AVURLAsset(url: url)
+        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension.lowercased()
+        let range = CMTimeRange(
+            start: .zero,
+            duration: CMTime(value: maxDurationMs, timescale: 1000)
+        )
+        if let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) {
+            let dest = try MPCache.uniqueURL(extension: ext)
+            session.outputURL = dest
+            session.outputFileType = ext == "mov" ? .mov : .mp4
+            session.timeRange = range
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                session.exportAsynchronously { cont.resume() }
+            }
+            if session.status == .completed {
+                return dest
+            }
+            try? FileManager.default.removeItem(at: dest)
+        }
+        guard let retry = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not create a video trimming session")
+        }
+        let dest = try MPCache.uniqueURL(extension: "mp4")
+        retry.outputURL = dest
+        retry.outputFileType = .mp4
+        retry.timeRange = range
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            retry.exportAsynchronously { cont.resume() }
+        }
+        if retry.status != .completed {
+            let reason = retry.error?.localizedDescription ?? "export failed"
+            try? FileManager.default.removeItem(at: dest)
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not trim video: \(reason)")
+        }
+        return dest
+    }
+
+    /// Extracts a JPEG frame at [timeMs] with its longest side at most
+    /// [maxDimension] pixels. Returns the JPEG bytes and pixel dimensions.
+    static func thumbnail(path: String, timeMs: Int64, maxDimension: Int64) async throws -> (data: Data, width: Int64, height: Int64) {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        var seconds = asset.duration.seconds
+        if #available(iOS 15.0, macOS 12.0, *) {
+            if let loaded = try? await asset.load(.duration) {
+                seconds = loaded.seconds
+            }
+        }
+        let durationMs = seconds.isFinite ? Int64((seconds * 1000).rounded()) : 0
+        var targetMs = max(0, timeMs)
+        if durationMs > 0 {
+            targetMs = min(targetMs, durationMs - 1)
+        }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        let dimension = CGFloat(max(1, maxDimension))
+        generator.maximumSize = CGSize(width: dimension, height: dimension)
+        let time = CMTime(value: CMTimeValue(targetMs), timescale: 1000)
+        let cgImage: CGImage
+        if #available(iOS 16.0, macOS 13.0, *) {
+            do {
+                cgImage = try await generator.image(at: time).image
+            } catch {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not extract a video frame: \(error.localizedDescription)")
+            }
+        } else {
+            do {
+                cgImage = try generator.copyCGImage(at: time, actualTime: nil)
+            } catch {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not extract a video frame: \(error.localizedDescription)")
+            }
+        }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data as CFMutableData,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not create JPEG encoder for thumbnail")
+        }
+        CGImageDestinationAddImage(destination, cgImage, [
+            kCGImageDestinationLossyCompressionQuality: 0.8,
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not encode video thumbnail")
+        }
+        return (data as Data, Int64(cgImage.width), Int64(cgImage.height))
     }
 }
 
@@ -471,4 +577,33 @@ func mpProcessConcurrently<Item>(
         start = end
     }
     return results.compactMap { $0 }
+}
+
+
+/// Writes a video thumbnail to the cache folder and returns it as a cached
+/// image [PickedMedia] record.
+func mpWriteVideoThumbnail(path: String, timeMs: Int64, maxDimension: Int64) async throws -> PickedMedia {
+    guard FileManager.default.fileExists(atPath: path) else {
+        throw MPErrors.make("E_PROCESSING_FAILED", "File not found: \(path)")
+    }
+    let thumb = try await MPVideoProcessor.thumbnail(path: path, timeMs: timeMs, maxDimension: maxDimension)
+    let dest = try MPCache.uniqueURL(extension: "jpg")
+    do {
+        try thumb.data.write(to: dest, options: .atomic)
+    } catch {
+        throw MPErrors.make("E_PROCESSING_FAILED", "Could not write thumbnail: \(error.localizedDescription)")
+    }
+    return PickedMedia(
+        path: dest.path,
+        uri: dest.absoluteString,
+        kind: .image,
+        mimeType: "image/jpeg",
+        width: thumb.width,
+        height: thumb.height,
+        fileSize: MPCache.fileSize(dest),
+        fileName: dest.lastPathComponent,
+        durationMs: 0,
+        assetId: "",
+        exifJson: ""
+    )
 }

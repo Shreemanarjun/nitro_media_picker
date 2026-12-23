@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
@@ -85,17 +86,20 @@ Future<void> _awaitElement(web.HTMLImageElement img) async {
   try {
     await img.decode().toDart;
   } catch (e) {
-    throw _err(MediaPickerErrorCode.processingFailed,
-        'The browser could not decode this image');
+    throw _err(
+      MediaPickerErrorCode.processingFailed,
+      'The browser could not decode this image',
+    );
   }
 }
 
 Future<({int width, int height})> _imageSize(web.Blob blob) async {
   final url = web.URL.createObjectURL(blob);
   try {
-    final img = web.HTMLImageElement()
-      ..src = url
-      ..decoding = 'async';
+    final img =
+        web.HTMLImageElement()
+          ..src = url
+          ..decoding = 'async';
     await _awaitElement(img);
     return (width: img.naturalWidth, height: img.naturalHeight);
   } finally {
@@ -104,25 +108,33 @@ Future<({int width, int height})> _imageSize(web.Blob blob) async {
 }
 
 Future<({int width, int height, int durationMs})> _videoInfo(
-    web.Blob blob) async {
+  web.Blob blob,
+) async {
   final url = web.URL.createObjectURL(blob);
   try {
-    final video = web.HTMLVideoElement()
-      ..src = url
-      ..preload = 'metadata'
-      ..muted = true;
+    final video =
+        web.HTMLVideoElement()
+          ..src = url
+          ..preload = 'metadata'
+          ..muted = true;
     final completer = Completer<void>();
     late final JSFunction onLoaded;
     late final JSFunction onError;
-    onLoaded = ((web.Event _) {
-      if (!completer.isCompleted) completer.complete();
-    }).toJS;
-    onError = ((web.Event _) {
-      if (!completer.isCompleted) {
-        completer.completeError(_err(MediaPickerErrorCode.processingFailed,
-            'The browser could not read this video'));
-      }
-    }).toJS;
+    onLoaded =
+        ((web.Event _) {
+          if (!completer.isCompleted) completer.complete();
+        }).toJS;
+    onError =
+        ((web.Event _) {
+          if (!completer.isCompleted) {
+            completer.completeError(
+              _err(
+                MediaPickerErrorCode.processingFailed,
+                'The browser could not read this video',
+              ),
+            );
+          }
+        }).toJS;
     video.addEventListener('loadedmetadata', onLoaded);
     video.addEventListener('error', onError);
     try {
@@ -140,20 +152,23 @@ Future<({int width, int height, int durationMs})> _videoInfo(
 
 Future<web.Blob> _encodeImage(
   web.Blob source,
-  ImageProcessingOptions options,
+  MediaProcessingOptions options,
   String sourceMime,
 ) async {
   final url = web.URL.createObjectURL(source);
   try {
-    final img = web.HTMLImageElement()
-      ..src = url
-      ..decoding = 'async';
+    final img =
+        web.HTMLImageElement()
+          ..src = url
+          ..decoding = 'async';
     await _awaitElement(img);
     final srcW = img.naturalWidth;
     final srcH = img.naturalHeight;
     if (srcW <= 0 || srcH <= 0) {
-      throw _err(MediaPickerErrorCode.processingFailed,
-          'Image has invalid dimensions');
+      throw _err(
+        MediaPickerErrorCode.processingFailed,
+        'Image has invalid dimensions',
+      );
     }
     var scale = 1.0;
     final maxW = options.maxWidth;
@@ -168,7 +183,8 @@ Future<web.Blob> _encodeImage(
     final targetW = (srcW * scale).round().clamp(1, srcW);
     final targetH = (srcH * scale).round().clamp(1, srcH);
 
-    final noReencode = options.format == OutputFormat.original &&
+    final noReencode =
+        options.format == OutputFormat.original &&
         targetW == srcW &&
         targetH == srcH;
     if (noReencode) return source;
@@ -181,20 +197,30 @@ Future<web.Blob> _encodeImage(
         mime = 'image/png';
       case OutputFormat.heic:
         // Unreachable: MediaPicker rejects HEIC on web before this point.
-        throw _err(MediaPickerErrorCode.unsupportedFormat,
-            'HEIC output is not supported on web');
+        throw _err(
+          MediaPickerErrorCode.unsupportedFormat,
+          'HEIC output is not supported on web',
+        );
+      case OutputFormat.webp:
+        mime = 'image/webp';
       case OutputFormat.original:
-        mime = const {'image/jpeg': 'image/jpeg', 'image/png': 'image/png'}
-                .containsKey(sourceMime)
-            ? sourceMime
-            : 'image/jpeg';
+        mime =
+            const {
+                  'image/jpeg': 'image/jpeg',
+                  'image/png': 'image/png',
+                }.containsKey(sourceMime)
+                ? sourceMime
+                : 'image/jpeg';
     }
 
     final canvas = web.OffscreenCanvas(targetW, targetH);
-    final ctx = canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D?;
+    final ctx =
+        canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D?;
     if (ctx == null) {
-      throw _err(MediaPickerErrorCode.processingFailed,
-          'Canvas 2D is not available in this browser');
+      throw _err(
+        MediaPickerErrorCode.processingFailed,
+        'Canvas 2D is not available in this browser',
+      );
     }
     ctx.drawImage(img, 0, 0, targetW, targetH);
     final encodeOptions = web.ImageEncodeOptions(
@@ -202,6 +228,13 @@ Future<web.Blob> _encodeImage(
       quality: mime == 'image/png' ? 1 : options.quality,
     );
     final blob = await canvas.convertToBlob(encodeOptions).toDart;
+    if (mime == 'image/webp' && blob.type != 'image/webp') {
+      // Browsers without a WebP encoder silently fall back to PNG.
+      throw _err(
+        MediaPickerErrorCode.unsupportedFormat,
+        'This browser cannot encode WebP images; use OutputFormat.jpeg or png',
+      );
+    }
     return blob;
   } finally {
     web.URL.revokeObjectURL(url);
@@ -212,12 +245,13 @@ Future<PickedAsset> _assetFromBlob(
   web.Blob blob, {
   required String fileName,
   required MediaKind kind,
-  required ImageProcessingOptions options,
+  required MediaProcessingOptions options,
   String? assetId,
 }) async {
-  final declaredMime = blob.type.isEmpty
-      ? _mimeForExtension(fileName.split('.').last)
-      : blob.type;
+  final declaredMime =
+      blob.type.isEmpty
+          ? _mimeForExtension(fileName.split('.').last)
+          : blob.type;
   final isVideo = kind == MediaKind.video || declaredMime.startsWith('video/');
   if (isVideo) {
     final info = await _videoInfo(blob);
@@ -232,12 +266,13 @@ Future<PickedAsset> _assetFromBlob(
       fileName: fileName,
       durationMs: info.durationMs,
       assetId: assetId,
-      exif: options.includeExif
-          ? <String, dynamic>{
-              'ImageWidth': info.width,
-              'ImageHeight': info.height,
-            }
-          : null,
+      exif:
+          options.includeExif
+              ? ExifMetadata.fromMap(<String, dynamic>{
+                'ImageWidth': info.width,
+                'ImageHeight': info.height,
+              })
+              : null,
       readBytes: () => _bytesOf(blob),
     );
   }
@@ -246,33 +281,37 @@ Future<PickedAsset> _assetFromBlob(
   final encoded = await _encodeImage(blob, options, declaredMime);
   final passthrough = identical(encoded, blob);
   final after = passthrough ? before : await _imageSize(encoded);
-  final outMime = encoded.type.isEmpty
-      ? (options.format == OutputFormat.png
-          ? 'image/png'
-          : options.format == OutputFormat.original
-              ? declaredMime
-              : 'image/jpeg')
-      : encoded.type;
+  final outMime =
+      encoded.type.isEmpty
+          ? switch (options.format) {
+            OutputFormat.png => 'image/png',
+            OutputFormat.webp => 'image/webp',
+            OutputFormat.original => declaredMime,
+            _ => 'image/jpeg',
+          }
+          : encoded.type;
   final extension = _extensionForMime(outMime);
-  final outName = passthrough
-      ? fileName
-      : 'mmp_${DateTime.now().millisecondsSinceEpoch}_${_counter += 1}.$extension';
+  final outName =
+      passthrough
+          ? fileName
+          : 'mmp_${DateTime.now().millisecondsSinceEpoch}_${_counter += 1}.$extension';
   final url = _registerUrl(encoded);
-  Map<String, dynamic>? exif;
+  ExifMetadata? exif;
   if (options.includeExif) {
     // Browsers strip metadata from canvas-encoded output, so read what the
     // browser can from the source bytes (JPEG EXIF subset) and always report
     // displayed dimensions.
-    exif = <String, dynamic>{
+    final map = <String, dynamic>{
       'ImageWidth': after.width,
       'ImageHeight': after.height,
     };
     try {
       final parsed = _parseJpegExif(await _bytesOf(blob));
-      if (parsed.isNotEmpty) exif.addAll(parsed);
+      if (parsed.isNotEmpty) map.addAll(parsed);
     } catch (_) {}
-    exif['ImageWidth'] = after.width;
-    exif['ImageHeight'] = after.height;
+    map['ImageWidth'] = after.width;
+    map['ImageHeight'] = after.height;
+    exif = ExifMetadata.fromMap(map);
   }
   return PickedAsset(
     uri: url,
@@ -295,38 +334,56 @@ Future<List<web.File>> _showFileInput({
   String? capture,
 }) {
   final completer = Completer<List<web.File>>();
-  final input = web.HTMLInputElement()
-    ..type = 'file'
-    ..accept = accept
-    ..multiple = multiple
-    ..style.display = 'none';
+  final input =
+      web.HTMLInputElement()
+        ..type = 'file'
+        ..accept = accept
+        ..multiple = multiple
+        ..style.display = 'none';
   if (capture != null) input.capture = capture;
   web.document.body?.appendChild(input);
 
   late final JSFunction onChange;
   late final JSFunction onCancel;
+  late final JSFunction onFocus;
+  Timer? cancelTimer;
   void finish(List<web.File> files) {
     if (completer.isCompleted) return;
+    cancelTimer?.cancel();
     input.removeEventListener('change', onChange);
     input.removeEventListener('cancel', onCancel);
+    web.window.removeEventListener('focus', onFocus);
     input.remove();
     completer.complete(files);
   }
 
-  onChange = ((web.Event _) {
-    final list = input.files;
-    final files = <web.File>[];
-    if (list != null) {
-      for (var i = 0; i < list.length; i++) {
-        final f = list.item(i);
-        if (f != null) files.add(f);
-      }
-    }
-    finish(files);
-  }).toJS;
+  onChange =
+      ((web.Event _) {
+        final list = input.files;
+        final files = <web.File>[];
+        if (list != null) {
+          for (var i = 0; i < list.length; i++) {
+            final f = list.item(i);
+            if (f != null) files.add(f);
+          }
+        }
+        finish(files);
+      }).toJS;
   onCancel = ((web.Event _) => finish(const <web.File>[])).toJS;
+  // Browsers without the `cancel` event on file inputs (older Safari/Firefox)
+  // regain window focus when the dialog closes. Give `change` a moment to
+  // arrive, then treat an empty selection as a cancel.
+  onFocus =
+      ((web.Event _) {
+        cancelTimer?.cancel();
+        cancelTimer = Timer(const Duration(milliseconds: 350), () {
+          final list = input.files;
+          if (list == null || list.length == 0) finish(const <web.File>[]);
+        });
+      }).toJS;
   input.addEventListener('change', onChange);
   input.addEventListener('cancel', onCancel);
+  web.window.addEventListener('focus', onFocus);
   input.click();
   return completer.future;
 }
@@ -352,17 +409,25 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
     supportsOrderedSelection: false,
     // Browsers have no HEIC encoder (Safari can decode, not encode).
     supportsHeicOutput: false,
+    // Canvas encodes WebP in Chromium/Firefox; checked again at encode time.
+    supportsWebpOutput: true,
+    supportsVideoThumbnails: true,
+    supportsVideoTrimming: false,
     supportsPendingResult: false,
     // JPEG EXIF subset only; PNG/WebP carry no metadata through the canvas.
     supportsExif: true,
+    // Canvas re-encoding strips metadata; passthrough keeps original bytes.
+    supportsExifWrite: false,
   );
 
   static bool _busy = false;
 
   Future<T> _exclusive<T>(Future<T> Function() run) async {
     if (_busy) {
-      throw _err(MediaPickerErrorCode.busy,
-          'A picker or camera from nitro_media_picker is already open');
+      throw _err(
+        MediaPickerErrorCode.busy,
+        'A picker or camera from nitro_media_picker is already open',
+      );
     }
     _busy = true;
     try {
@@ -391,40 +456,50 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
         }
         final assets = <PickedAsset>[];
         for (final file in selected) {
-          final mime = file.type.isEmpty
-              ? _mimeForExtension(file.name.split('.').last)
-              : file.type;
+          final mime =
+              file.type.isEmpty
+                  ? _mimeForExtension(file.name.split('.').last)
+                  : file.type;
           final kind =
               mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
           if (!options.mediaKinds.contains(kind)) {
-            throw _err(MediaPickerErrorCode.unsupportedMedia,
-                'Picked item is not one of the requested media kinds');
+            throw _err(
+              MediaPickerErrorCode.unsupportedMedia,
+              'Picked item is not one of the requested media kinds',
+            );
           }
-          assets.add(await _assetFromBlob(file,
+          assets.add(
+            await _assetFromBlob(
+              file,
               fileName: file.name,
               kind: kind,
-              options: options.processing));
+              options: options.processing,
+            ),
+          );
         }
         return PickResult.picked(assets);
       });
 
   @override
-  Future<PickResult> captureMedia(CaptureMediaOptions options) =>
-      _exclusive(() async {
-        final accept = options.kind == MediaKind.video ? 'video/*' : 'image/*';
-        final files = await _showFileInput(
-          accept: accept,
-          multiple: false,
-          capture: options.camera == CameraDevice.front ? 'user' : 'environment',
-        );
-        if (files.isEmpty) return const PickResult.canceled();
-        final file = files.first;
-        final asset = await _assetFromBlob(file,
-            fileName: file.name,
-            kind: options.kind,
-            options: options.processing);
-        return PickResult.picked([asset]);
-      });
+  Future<PickResult> captureMedia(CaptureMediaOptions options) => _exclusive(
+    () async {
+      final accept = options.kind == MediaKind.video ? 'video/*' : 'image/*';
+      final files = await _showFileInput(
+        accept: accept,
+        multiple: false,
+        capture: options.camera == CameraDevice.front ? 'user' : 'environment',
+      );
+      if (files.isEmpty) return const PickResult.canceled();
+      final file = files.first;
+      final asset = await _assetFromBlob(
+        file,
+        fileName: file.name,
+        kind: options.kind,
+        options: options.processing,
+      );
+      return PickResult.picked([asset]);
+    },
+  );
 
   @override
   bool get hasPendingPick => false;
@@ -445,20 +520,88 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
   }
 
   @override
+  Future<void> deleteAsset(PickedAsset asset) async {
+    if (_objectUrls.remove(asset.uri)) {
+      try {
+        web.URL.revokeObjectURL(asset.uri);
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> saveAsset(PickedAsset asset, {String? path}) async {
+    final anchor =
+        web.HTMLAnchorElement()
+          ..href = asset.uri
+          ..download = asset.fileName
+          ..style.display = 'none';
+    web.document.body?.appendChild(anchor);
+    try {
+      anchor.click();
+    } finally {
+      anchor.remove();
+    }
+  }
+
+  @override
   Future<PickedAsset> processFile(
-      String path, ImageProcessingOptions options) async {
+    String path,
+    MediaProcessingOptions options,
+  ) async {
     throw _err(
       MediaPickerErrorCode.unsupportedOperation,
       'processFile needs a filesystem, which the browser does not expose. '
-      'Use processBytes with the file bytes instead.',
+      'Use processUri for a fetchable URL or processBytes for file bytes.',
     );
   }
+
+  @override
+  Future<PickedAsset> processUri(
+    String uri,
+    MediaProcessingOptions options,
+  ) async {
+    final web.Response response;
+    try {
+      response = await web.window.fetch(uri.toJS).toDart;
+    } catch (e) {
+      throw _err(
+        MediaPickerErrorCode.processingFailed,
+        'Could not fetch $uri: $e',
+      );
+    }
+    if (!response.ok) {
+      throw _err(
+        MediaPickerErrorCode.processingFailed,
+        'Could not fetch $uri (${response.status})',
+      );
+    }
+    final blob = await response.blob().toDart;
+    final segments = Uri.tryParse(uri)?.pathSegments;
+    final name =
+        (segments != null && segments.isNotEmpty) ? segments.last : 'media';
+    final ext = name.contains('.') ? name.split('.').last : '';
+    final mime = blob.type.isEmpty ? _mimeForExtension(ext) : blob.type;
+    final kind = mime.startsWith('video/') ? MediaKind.video : MediaKind.image;
+    return _assetFromBlob(
+      blob,
+      fileName: name.isEmpty ? 'media' : name,
+      kind: kind,
+      options: options,
+    );
+  }
+
+  @override
+  Future<Uint8List> videoThumbnail(
+    PickedAsset asset, {
+    required int maxDimension,
+    required int timeMs,
+  }) => _videoThumbnail(asset.uri, maxDimension, timeMs);
 
   @override
   Future<PickedAsset> processBytes(
     Uint8List data,
     String fileExtension,
-    ImageProcessingOptions options,
+    MediaProcessingOptions options,
   ) async {
     final mime = _mimeForExtension(fileExtension);
     final bytes = data.toJS;
@@ -467,10 +610,12 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
       'image.$fileExtension',
       web.FilePropertyBag(type: mime),
     );
-    return _assetFromBlob(file,
-        fileName: 'image.$fileExtension',
-        kind: MediaKind.image,
-        options: options);
+    return _assetFromBlob(
+      file,
+      fileName: 'image.$fileExtension',
+      kind: MediaKind.image,
+      options: options,
+    );
   }
 }
 
@@ -505,9 +650,10 @@ Map<String, dynamic> _readTiff(Uint8List b, int tiff) {
   final little = b[tiff] == 0x49;
   int u16(int o) =>
       little ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
-  int u32(int o) => little
-      ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24))
-      : ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+  int u32(int o) =>
+      little
+          ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24))
+          : ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
   if (u16(tiff + 2) != 42) return const {};
   final ifd = tiff + u32(tiff + 4);
   if (ifd + 2 > b.length) return const {};
@@ -536,13 +682,13 @@ Map<String, dynamic> _readTiff(Uint8List b, int tiff) {
     return String.fromCharCodes(codes).trim();
   }
 
-  int? readNumber(int type, int n, int valueOff) {
+  num? readNumber(int type, int n, int valueOff) {
     if (type == 3) return u16(valueOff);
     if (type == 4) return u32(valueOff);
     if (type == 5) {
       final num = u32(valueOff);
       final den = u32(valueOff + 4);
-      return den == 0 ? null : (num / den * 1000).round();
+      return den == 0 ? null : num / den;
     }
     return null;
   }
@@ -566,4 +712,107 @@ Map<String, dynamic> _readTiff(Uint8List b, int tiff) {
     }
   }
   return out;
+}
+
+/// Extracts a JPEG frame from a video URL via HTMLVideoElement + OffscreenCanvas.
+Future<Uint8List> _videoThumbnail(String uri, int maxDimension, int timeMs) {
+  final completer = Completer<Uint8List>();
+  final video =
+      web.HTMLVideoElement()
+        ..src = uri
+        ..muted = true
+        ..preload = 'auto';
+  video.style.display = 'none';
+  web.document.body?.appendChild(video);
+
+  Timer? timeout;
+  late final JSFunction onLoaded;
+  late final JSFunction onSeeked;
+  late final JSFunction onError;
+  var capturing = false;
+
+  void cleanup() {
+    timeout?.cancel();
+    video.removeEventListener('loadedmetadata', onLoaded);
+    video.removeEventListener('seeked', onSeeked);
+    video.removeEventListener('error', onError);
+    video.remove();
+  }
+
+  void fail(String message) {
+    if (completer.isCompleted) return;
+    cleanup();
+    completer.completeError(
+      _err(MediaPickerErrorCode.processingFailed, message),
+    );
+  }
+
+  Future<void> capture() async {
+    if (capturing || completer.isCompleted) return;
+    capturing = true;
+    try {
+      final w = video.videoWidth;
+      final h = video.videoHeight;
+      if (w <= 0 || h <= 0) {
+        fail('Video has invalid dimensions');
+        return;
+      }
+      final scale = math.min(1.0, maxDimension / math.max(w, h));
+      final tw = math.max(1, (w * scale).round());
+      final th = math.max(1, (h * scale).round());
+      final canvas = web.OffscreenCanvas(tw, th);
+      final ctx =
+          canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D?;
+      if (ctx == null) {
+        fail('Canvas 2D is not available in this browser');
+        return;
+      }
+      ctx.drawImage(video, 0, 0, tw, th);
+      final blob =
+          await canvas
+              .convertToBlob(
+                web.ImageEncodeOptions(type: 'image/jpeg', quality: 0.8),
+              )
+              .toDart;
+      final buffer = await blob.arrayBuffer().toDart;
+      if (completer.isCompleted) return;
+      cleanup();
+      completer.complete(buffer.toDart.asUint8List());
+    } catch (e) {
+      fail('Could not generate video thumbnail: $e');
+    }
+  }
+
+  onLoaded =
+      ((web.Event _) {
+        try {
+          final durationMs =
+              video.duration.isFinite
+                  ? (video.duration * 1000).round()
+                  : timeMs;
+          final maxTarget = durationMs > 0 ? durationMs - 1 : 0;
+          final target = timeMs.clamp(0, maxTarget < 0 ? 0 : maxTarget);
+          video.currentTime = target / 1000.0;
+          // Setting currentTime to the current position starts no seek, so no
+          // `seeked` event would arrive.
+          if (!video.seeking) capture();
+        } catch (e) {
+          fail('Could not seek video: $e');
+        }
+      }).toJS;
+  onSeeked =
+      ((web.Event _) {
+        capture();
+      }).toJS;
+  onError =
+      ((web.Event _) => fail('The browser could not load this video')).toJS;
+
+  video.addEventListener('loadedmetadata', onLoaded);
+  video.addEventListener('seeked', onSeeked);
+  video.addEventListener('error', onError);
+  timeout = Timer(
+    const Duration(seconds: 30),
+    () => fail('Timed out reading video metadata'),
+  );
+  return completer.future;
 }

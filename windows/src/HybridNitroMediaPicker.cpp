@@ -527,6 +527,11 @@ public:
         mmp::postPickedList(dartPort, {});
     }
 
+    void videoThumbnail(const std::string&, int64_t, int64_t, NitroError* err, int64_t dartPort) override {
+        mmp::reportError(err, "E_UNSUPPORTED_OPERATION", "Video thumbnails are not supported on this platform");
+        mmp::postNull(dartPort);
+    }
+
     void clearCache(NitroError* err, int64_t dartPort) override {
         try {
             mmp::postInt64(dartPort, mmp::clearCache());

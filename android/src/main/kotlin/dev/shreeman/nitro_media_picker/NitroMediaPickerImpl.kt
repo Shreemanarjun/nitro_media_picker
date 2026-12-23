@@ -42,8 +42,12 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         supportsOrderedSelection = false,
         // BitmapFactory/ImageDecoder can only emit JPEG, PNG or WEBP.
         supportsHeicOutput = false,
+        supportsWebpOutput = true,
+        supportsVideoThumbnails = true,
+        supportsVideoTrimming = true,
         supportsPendingResult = true,
         supportsExif = true,
+        supportsExifWrite = true,
     )
 
     private fun isCameraAvailable(): Boolean {
@@ -100,6 +104,7 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 quality = options.quality,
                 format = options.format,
                 includeExif = options.includeExif,
+                maxVideoDurationMs = options.maxVideoDurationMs,
             )
             val request = JSONObject()
                 .put("type", "capture")
@@ -130,6 +135,10 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
 
     override suspend fun getPendingResult(timeoutMs: Long): List<PickedMedia> {
         return PickerCoordinator.getPendingResult(timeoutMs)
+    }
+
+    override suspend fun videoThumbnail(path: String, timeMs: Long, maxDimension: Long): PickedMedia {
+        return MediaProcessor.videoThumbnail(PickerCoordinator.requireContext(), path, timeMs, maxDimension)
     }
 
     override suspend fun clearCache(): Long {

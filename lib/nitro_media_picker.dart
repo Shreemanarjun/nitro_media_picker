@@ -11,7 +11,7 @@
 /// if (caps.canPick) {
 ///   final result = await pickMedia(const PickMediaOptions(
 ///     selectionLimit: 5,
-///     processing: ImageProcessingOptions(maxWidth: 2048, format: OutputFormat.jpeg),
+///     processing: MediaProcessingOptions(maxWidth: 2048, format: OutputFormat.jpeg),
 ///   ));
 ///   for (final asset in result.assets) {
 ///     print('${asset.path ?? asset.uri} ${asset.width}x${asset.height}');

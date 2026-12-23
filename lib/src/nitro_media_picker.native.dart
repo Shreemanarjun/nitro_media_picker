@@ -9,7 +9,7 @@ part 'nitro_media_picker.g.dart';
 enum NativeMediaKind { image, video }
 
 @HybridEnum()
-enum NativeOutputFormat { original, jpeg, png, heic }
+enum NativeOutputFormat { original, jpeg, png, heic, webp }
 
 @HybridEnum()
 enum NativeCameraDevice { back, front }
@@ -24,8 +24,12 @@ class NativeCapabilities {
   final bool supportsMultiSelect;
   final bool supportsOrderedSelection;
   final bool supportsHeicOutput;
+  final bool supportsWebpOutput;
+  final bool supportsVideoThumbnails;
+  final bool supportsVideoTrimming;
   final bool supportsPendingResult;
   final bool supportsExif;
+  final bool supportsExifWrite;
 
   const NativeCapabilities({
     required this.canPick,
@@ -34,8 +38,12 @@ class NativeCapabilities {
     required this.supportsMultiSelect,
     required this.supportsOrderedSelection,
     required this.supportsHeicOutput,
+    required this.supportsWebpOutput,
+    required this.supportsVideoThumbnails,
+    required this.supportsVideoTrimming,
     required this.supportsPendingResult,
     required this.supportsExif,
+    required this.supportsExifWrite,
   });
 }
 
@@ -57,6 +65,10 @@ class NativePickerOptions {
   final NativeOutputFormat format;
   final bool includeExif;
 
+  /// Trim picked/processed videos to at most this many milliseconds (0 = keep
+  /// the full duration).
+  final int maxVideoDurationMs;
+
   const NativePickerOptions({
     required this.allowImages,
     required this.allowVideos,
@@ -67,6 +79,7 @@ class NativePickerOptions {
     required this.quality,
     required this.format,
     required this.includeExif,
+    required this.maxVideoDurationMs,
   });
 }
 
@@ -81,6 +94,10 @@ class NativeCaptureOptions {
   final NativeOutputFormat format;
   final bool includeExif;
 
+  /// Trim the captured video to at most this many milliseconds (0 = keep the
+  /// full duration).
+  final int maxVideoDurationMs;
+
   const NativeCaptureOptions({
     required this.kind,
     required this.camera,
@@ -90,6 +107,7 @@ class NativeCaptureOptions {
     required this.quality,
     required this.format,
     required this.includeExif,
+    required this.maxVideoDurationMs,
   });
 }
 
@@ -165,6 +183,12 @@ abstract class NitroMediaPicker extends HybridObject {
   @nitroNativeAsync
   Future<int> clearCache();
 
+  /// Writes a JPEG thumbnail of the video at [path] at [timeMs] (clamped to
+  /// the duration), at most [maxDimension] pixels on its longest side, and
+  /// returns it as a cached [PickedMedia] image record.
+  @nitroNativeAsync
+  Future<PickedMedia> videoThumbnail(String path, int timeMs, int maxDimension);
+
   /// Runs encoded image bytes through the same processing pipeline as a picked
   /// image. Used by tests and by apps that already hold encoded bytes.
   @nitroNativeAsync
@@ -177,8 +201,5 @@ abstract class NitroMediaPicker extends HybridObject {
   /// Copies an image file and runs the copy through the same processing
   /// pipeline as a picked image. The original file is never modified.
   @nitroNativeAsync
-  Future<PickedMedia> processFile(
-    String path,
-    NativePickerOptions options,
-  );
+  Future<PickedMedia> processFile(String path, NativePickerOptions options);
 }

@@ -6,17 +6,17 @@ A high-performance Flutter media picker built on the
 [Nitrogen SDK](https://github.com/Shreemanarjun/nitro_ecosystem) (`nitro` FFI
 instead of method channels). Pick photos and videos from the system library or
 capture them with the camera on every platform, with optional resizing,
-re-encoding, EXIF orientation correction and metadata.
+re-encoding, EXIF orientation correction, metadata, video trimming and
+thumbnails.
 
 ```dart
 final caps = await MediaPicker.instance.capabilities;
 if (!caps.canPick) return;
 
 final result = await pickMedia(
-  const PickMediaOptions(
-    mediaKinds: [MediaKind.image, MediaKind.video],
+  PickMediaOptions.mixed(
     selectionLimit: 5,
-    processing: ImageProcessingOptions(
+    processing: const MediaProcessingOptions(
       maxWidth: 2048,
       quality: 0.85,
       format: OutputFormat.jpeg,
@@ -26,20 +26,23 @@ final result = await pickMedia(
 if (!result.canceled) {
   for (final asset in result.assets) {
     print('${asset.path ?? asset.uri} ${asset.width}x${asset.height} '
-        '${asset.fileSize}B');
+        '${asset.fileSize}B ${asset.exif?.make ?? ''}');
   }
 }
 
-final photo = await captureMedia(const CaptureMediaOptions(
-  processing: ImageProcessingOptions(maxWidth: 1600),
+final photo = await captureMedia(CaptureMediaOptions.photo(
+  processing: const MediaProcessingOptions(maxWidth: 1600),
 ));
+
+final thumb = await generateThumbnail(photo, maxDimension: 256); // JPEG bytes
 ```
 
 ## Features
 
 - **All platforms**: Android, iOS, macOS, Windows, Linux and Web.
 - **System pickers everywhere** — Android Photo Picker (with Play services
-  backport / document picker fallback), iOS `PHPickerViewController`, macOS
+  backport / document picker fallback), iOS `PHPickerViewController` (ordered
+  selection via `PHPickerConfiguration.selection` on iOS 15+), macOS
   `NSOpenPanel` (UTType on macOS 11+), Windows `IFileOpenDialog`, Linux
   `GtkFileChooserNative`, Web `<input type="file">`.
 - **Camera capture** — Android camera app, iOS `UIImagePickerController`,
@@ -56,15 +59,32 @@ final photo = await captureMedia(const CaptureMediaOptions(
   - Up to 3 picked items are processed concurrently off the UI thread.
   - Nitro FFI calls (`@nitroNativeAsync`) on native platforms; no method
     channel overhead.
-- **Resize + re-encode** to JPEG, PNG or HEIC. HEIC is only written where
-  `capabilities.supportsHeicOutput` is true (Apple platforms); elsewhere
-  requesting `OutputFormat.heic` throws `E_UNSUPPORTED_FORMAT`.
-- **EXIF** orientation applied to pixels; optional EXIF/GPS metadata in the
-  result and in re-encoded files (stripped otherwise).
-- **Videos** are copied untouched with dimensions and duration included.
+- **Resize + re-encode** to JPEG, PNG, HEIC (Apple) or WebP (Android, Web).
+  HEIC/WebP are only written where the matching capability is true; elsewhere
+  they throw `E_UNSUPPORTED_FORMAT`.
+- **Typed EXIF**: `PickedAsset.exif` is an `ExifMetadata` model (make, model,
+  dates, dimensions, orientation, ISO, aperture, exposure, focal length, GPS)
+  normalised across Apple's grouped maps, Android's string attributes,
+  Windows' flat tags and the Web JPEG reader. `includeExif` also writes
+  metadata into re-encoded JPEGs on Apple and Android
+  (`supportsExifWrite`).
+- **Videos**: copied untouched with dimensions/duration; trimmed to
+  `MediaProcessingOptions.maxVideoDuration` on Apple and Android
+  (`supportsVideoTrimming`, remux without re-encoding where possible); the
+  camera `maxDuration` hint is enforced by trimming where supported.
+- **Thumbnails**: `generateThumbnail` produces JPEG bytes for images on every
+  platform and for videos on Android, iOS, macOS and Web
+  (`supportsVideoThumbnails`).
+- **Post-processing**: `processBytes` (all platforms), `processFile`
+  (native), `processUri` (native `file://`/paths; web fetches `blob:`/HTTP
+  URLs).
+- **Asset management**: `deleteAsset`, `saveAsset` (native copy to a path;
+  web browser download), `clearCache`.
 - **Android process-death recovery** via a non-blocking `getPendingResult()`.
 - **Testable** — swap in your own `MediaPickerPlatform` with
-  `MediaPicker(platform: ...)` or `debugSetMediaPickerPlatform`.
+  `MediaPicker(platform: ...)` or `debugSetMediaPickerPlatform`, or use the
+  ready-made `FakeMediaPickerPlatform` from
+  `package:nitro_media_picker/testing.dart`.
 
 ## Platform support
 
@@ -72,26 +92,29 @@ Values below are exactly what `MediaPicker.instance.capabilities` reports.
 
 | Capability | Android | iOS | macOS | Windows | Linux | Web |
 | --- | --- | --- | --- | --- | --- | --- |
-| `canPick` (images/videos) | ✅ | ✅ (iOS 14+ multi-select; iOS 13 single-select) | ✅ | ✅ | ✅ | ✅ |
+| `canPick` (images/videos) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `supportsMultiSelect` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `supportsOrderedSelection` | — | — | — | — | — | — |
-| `canCapture` | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ (browser `capture`) |
-| `supportsHeicOutput` | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ |
-| `supportsPendingResult` | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `supportsExif` | ✅ (common tags) | ✅ (full groups) | ✅ (full groups) | ✅ (common tags) | ❌ (orientation + size only) | ✅ (JPEG subset) |
-| Video dimensions / duration | ✅ | ✅ | ✅ | ✅ | ✅ (MP4/MOV) | ✅ |
+| `supportsOrderedSelection` | — | ✅ (iOS 15+) | — | — | — | — |
+| `canCapture` | ✅ | ✅ | ✅ | — | — | ✅ (browser `capture`) |
+| `supportsHeicOutput` | — | ✅ | ✅ | — | — | — |
+| `supportsWebpOutput` | ✅ | — | — | — | — | ✅ |
+| `supportsVideoThumbnails` | ✅ | ✅ | ✅ | — | — | ✅ |
+| `supportsVideoTrimming` | ✅ | ✅ | ✅ | — | — | — |
+| `supportsPendingResult` | ✅ | — | — | — | — | — |
+| `supportsExif` | ✅ (common tags) | ✅ (full groups) | ✅ (full groups) | ✅ (common tags) | — | ✅ (JPEG subset) |
+| `supportsExifWrite` | ✅ (JPEG) | ✅ | ✅ | — | — | — |
 
 Notes:
 
-- `orderedSelection` is best effort everywhere; no current backend reports
-  `supportsOrderedSelection`.
 - On Web there is no filesystem: `PickedAsset.path` is `null` and
-  `PickedAsset.uri` is a `blob:` object URL. `clearCache()` revokes them.
+  `PickedAsset.uri` is a `blob:` object URL. `clearCache()` and `deleteAsset()`
+  revoke them. `saveAsset` triggers a browser download. `processUri` fetches
+  the URL (blob URLs or HTTP(S) with CORS).
 - `captureMedia` on Web uses `<input type="file" capture>`: mobile browsers open
-  the camera; desktop browsers open the file chooser.
+  the camera; desktop browsers open the file chooser. Cancel is detected via
+  the `cancel` event with a window-focus fallback for older browsers.
 - Windows/Linux camera capture is not implemented yet; picking and image/video
-  processing work fully. `capabilities.canCapture` is `false` there and
-  `captureMedia` throws `E_UNSUPPORTED_OPERATION`.
+  processing work fully (`canCapture: false`).
 
 ## Install
 
@@ -99,7 +122,7 @@ Notes:
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^0.1.0
+  nitro_media_picker: ^0.2.0
 ```
 
 ## Platform setup
@@ -192,31 +215,44 @@ the `capture` attribute and needs a secure context (HTTPS or localhost).
 ```dart
 final caps = await MediaPicker.instance.capabilities;
 // caps.platform, canPick, canCapture, supportsVideo, supportsMultiSelect,
-// supportsOrderedSelection, supportsHeicOutput, supportsPendingResult, supportsExif
+// supportsOrderedSelection, supportsHeicOutput, supportsWebpOutput,
+// supportsVideoThumbnails, supportsVideoTrimming, supportsPendingResult,
+// supportsExif, supportsExifWrite
+await MediaPicker.instance.refreshCapabilities(); // re-query after cache
 ```
 
 ### `pickMedia([PickMediaOptions options])`
 
 Opens the system photo picker and resolves to a `PickResult` (`canceled: true`
 when dismissed without selection). Throws `E_UNSUPPORTED_OPERATION` when
-`caps.canPick` is false, and `E_UNSUPPORTED_FORMAT` for `OutputFormat.heic`
-when `caps.supportsHeicOutput` is false.
+`caps.canPick` is false and `E_UNSUPPORTED_FORMAT` for HEIC/WebP on platforms
+without that encoder.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `mediaKinds` | `List<MediaKind>` | `[image]` | Which kinds the picker offers. |
 | `selectionLimit` | `int?` | `1` | Max items; `null` allows as many as the platform accepts. |
-| `orderedSelection` | `bool` | `false` | Best-effort selection order. |
-| `processing` | `ImageProcessingOptions` | `ImageProcessingOptions.none` | Resize / encode / metadata options. |
+| `orderedSelection` | `bool` | `false` | Selection order where `supportsOrderedSelection` is true. |
+| `processing` | `MediaProcessingOptions` | `MediaProcessingOptions.none` | Resize / encode / metadata / video trim options. |
 
-`ImageProcessingOptions`:
+Cancellation: `pickWithCancel(options, PickCancelToken())` /
+`captureWithCancel(...)` (top-level `pickMediaWithCancel`,
+`captureMediaWithCancel`) complete the Dart future with `E_CANCELED` when
+`token.cancel()` is called while the picker/camera is open. The OS dialog
+cannot be dismissed programmatically on every platform, so it finishes in the
+background and a new pick before it closes fails with `E_BUSY`. Pre-canceled
+tokens reject before opening anything.
+
+Presets: `PickMediaOptions.photo(...)`, `.video(...)`, `.mixed(...)`.
+`MediaProcessingOptions`:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `maxWidth`, `maxHeight` | `int?` | `null` | Scale images down to fit (pixels); `null` = no limit. Never upscales. |
 | `quality` | `double` | `0.85` | 0..1, used when an image is re-encoded. |
-| `format` | `OutputFormat` | `original` | `original` keeps the file untouched unless resized; otherwise `jpeg`, `png` or `heic`. |
-| `includeExif` | `bool` | `false` | Include EXIF/GPS/TIFF metadata in the result and in written files. |
+| `format` | `OutputFormat` | `original` | `original`, `jpeg`, `png`, `heic`, `webp`. |
+| `includeExif` | `bool` | `false` | Return typed metadata and write it into re-encoded images where supported. |
+| `maxVideoDuration` | `Duration?` | `null` | Trim videos to this length (requires `supportsVideoTrimming`). |
 
 All option classes are immutable with `copyWith`, `==`, `hashCode` and
 `toString`.
@@ -230,31 +266,47 @@ Opens the camera to take one photo or record one video. Throws
 | --- | --- | --- | --- |
 | `kind` | `MediaKind` | `image` | Take a photo or record a video. |
 | `camera` | `CameraDevice` | `back` | Starting camera; camera apps may ignore it. |
-| `maxDuration` | `Duration?` | `null` | Longest video; camera apps may clamp it. |
-| `processing` | `ImageProcessingOptions` | none | Resize / encode / metadata options. |
+| `maxDuration` | `Duration?` | `null` | Camera hint and enforced trim limit for videos on platforms with `supportsVideoTrimming`. |
+| `processing` | `MediaProcessingOptions` | none | Resize / encode / metadata / video trim options. |
+
+Presets: `CaptureMediaOptions.photo(...)`, `.video(...)`.
+
+### `generateThumbnail(PickedAsset asset, {int maxDimension = 256, Duration at = Duration.zero, double quality = 0.8})`
+
+Returns JPEG thumbnail bytes. Images are downscaled through `processBytes`
+(the temporary cache file is deleted). Videos extract a frame at `at` where
+`caps.supportsVideoThumbnails` is true; elsewhere it throws
+`E_UNSUPPORTED_OPERATION`.
 
 ### Other functions
 
 - `Future<PickResult?> getPendingResult({Duration timeout = Duration.zero})` —
-  see Android section. Returns `null` on platforms without
-  `supportsPendingResult`.
-- `Future<int> clearCache()` — deletes every file this package wrote to its
-  cache folder (Web: revokes object URLs) and returns the count. Assets already
-  handed out stop being valid.
-- `Future<PickedAsset> processFile(String path, [ImageProcessingOptions options])`
-  — native only: runs a copy of an image file through the same pipeline as a
-  pick without touching the original. Web throws `E_UNSUPPORTED_OPERATION`.
-- `Future<PickedAsset> processBytes(Uint8List data, String fileExtension, [ImageProcessingOptions options])`
-  — cross-platform: runs encoded image bytes through the same pipeline.
+  Android process-death recovery; returns `null` elsewhere.
+- `Future<int> clearCache()` — deletes every file this package wrote (Web:
+  revokes all object URLs) and returns the count.
+- `Future<void> deleteAsset(PickedAsset asset)` — removes one cached asset
+  (Web: revokes its object URL); deleting twice is a no-op.
+- `Future<void> saveAsset(PickedAsset asset, {String? path})` — copies the
+  asset to `path` on native platforms (parent dirs created, path required);
+  triggers a browser download on Web.
+- `Future<PickedAsset> processFile(String path, [MediaProcessingOptions options])`
+  — native only; runs a copy through the pipeline without touching the source.
+- `Future<PickedAsset> processUri(String uri, [MediaProcessingOptions options])`
+  — native accepts `file://` URIs and bare paths; Web fetches the URL.
+- `Future<PickedAsset> processBytes(Uint8List data, String fileExtension, [MediaProcessingOptions options])`
+  — runs encoded image bytes through the pipeline.
 
-Every function also exists as a method on `MediaPicker`, which accepts a
-custom `MediaPickerPlatform`:
+Every function also exists on `MediaPicker`, which accepts a custom
+`MediaPickerPlatform` (or use `FakeMediaPickerPlatform` from
+`package:nitro_media_picker/testing.dart`):
 
 ```dart
-class FakePicker implements MediaPickerPlatform { /* ... */ }
+import 'package:nitro_media_picker/testing.dart';
 
-final picker = MediaPicker(platform: FakePicker());
-await picker.pick(const PickMediaOptions());
+final picker = MediaPicker(
+  platform: FakeMediaPickerPlatform(capabilitiesValue: myCapabilities),
+);
+await picker.pick(PickMediaOptions.photo());
 ```
 
 ### Results
@@ -270,23 +322,29 @@ await picker.pick(const PickMediaOptions());
 | `mimeType` | MIME type of the written file. |
 | `width`, `height` | Displayed pixel dimensions (EXIF orientation applied). |
 | `fileSize` | Size of the written file in bytes. |
-| `fileName` | Name of the written file. |
+| `fileName` / `extension` | Written file name and lower-case extension. |
 | `durationMs` / `duration` | Video length (0 for images). |
 | `assetId` | Photo-library identifier on iOS when exposed; null otherwise. |
-| `exif` | Decoded EXIF/GPS/TIFF map when `includeExif` is true; null otherwise. |
+| `exif` | `ExifMetadata?` with typed fields + `raw` map; null unless `includeExif`. |
 | `isInMemory` | True on Web (no filesystem path). |
 | `readBytes()` | `Future<Uint8List>` — reads the cache file (Web: fetches `uri`). |
 
+`ExifMetadata` fields: `make`, `model`, `dateTime`, `dateTimeOriginal`,
+`width`, `height`, `orientation`, `iso`, `fNumber`, `exposureTime` (seconds),
+`focalLength` (mm), `gpsLatitude`, `gpsLongitude`, `gpsAltitude` and `raw`.
+
 ### Errors
 
-Every failure throws `MediaPickerException` with a stable `code` and a message:
+Every failure throws `MediaPickerException` with a stable `code`, a message and
+the original exception in `cause` when mapped from the platform:
 
 | Code | When |
 | --- | --- |
 | `E_BUSY` | Another picker or camera from this package is already open. |
+| `E_CANCELED` | A `PickCancelToken` canceled the Dart-side wait. |
 | `E_INVALID_OPTIONS` | An option is out of range (checked before anything opens). |
-| `E_UNSUPPORTED_OPERATION` | The platform cannot do this (`canCapture` false, `processFile` on Web). |
-| `E_UNSUPPORTED_FORMAT` | `OutputFormat.heic` on a platform without HEIC encoding. |
+| `E_UNSUPPORTED_OPERATION` | The platform cannot do this (`canCapture` false, video trim/thumbnail unavailable, `processFile` on Web). |
+| `E_UNSUPPORTED_FORMAT` | HEIC/WebP requested on a platform without that encoder. |
 | `E_CAMERA_UNAVAILABLE` | No camera/camera app on a platform that supports capture. |
 | `E_PERMISSION_DENIED` | Camera access was refused. |
 | `E_NO_ACTIVITY` / `E_NO_VIEW_CONTROLLER` | No visible screen to present from. |
@@ -296,15 +354,15 @@ Every failure throws `MediaPickerException` with a stable `code` and a message:
 | `E_SETUP_REQUIRED` | The native plugin is not attached. |
 | `E_UNKNOWN` | Any other platform error. |
 
-`MediaPickerException.isUnsupported` is true for the codes where retrying
-cannot help (`E_UNSUPPORTED_OPERATION`, `E_UNSUPPORTED_FORMAT`,
+`MediaPickerException.isUnsupported` is true for codes where retrying cannot
+help (`E_UNSUPPORTED_OPERATION`, `E_UNSUPPORTED_FORMAT`,
 `E_CAMERA_UNAVAILABLE`, `E_NOT_IMPLEMENTED`).
 
 Cancellation is not an error: it resolves with `PickResult.canceled()`.
 
-Files stay in the cache folder until you delete them or call `clearCache()`.
-The OS may also clear the cache folder when storage is low, so copy files you
-want to keep.
+Files stay in the cache folder until you delete them, `saveAsset` them, or call
+`clearCache()`. The OS may also clear the cache folder when storage is low, so
+copy files you want to keep.
 
 ## Performance notes
 
@@ -317,6 +375,9 @@ want to keep.
   orientation + exact scaling once; Windows uses a WIC flip rotator + scaler
   feeding the encoder; Linux uses GdkPixbuf rotate/scale; Web draws straight to
   an `OffscreenCanvas` at target size.
+- **Video trimming**: Apple uses `AVAssetExportSession` passthrough (fallback
+  re-encode); Android remuxes samples with `MediaExtractor`/`MediaMuxer` on a
+  keyframe boundary. No full decode.
 - **Concurrency**: picked items are processed by at most 3 workers at a time off
   the UI thread, preserving order.
 
@@ -335,14 +396,21 @@ flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
 flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
-The unit suite covers option validation, value semantics and the `MediaPicker`
-facade against a fake `MediaPickerPlatform` (capability gating, HEIC rejection,
-pending-result states, error mapping). The browser suite runs the real web
-backend (`OffscreenCanvas`, blob URLs, JPEG EXIF parser) in Chrome under both
-dart2js and dart2wasm. The native integration suite (11 tests) exercises
-resizing/re-encoding, capability-checked HEIC output, passthrough copy, EXIF
-handling, `processBytes`, `processFile`, `clearCache`, validation and error
+The unit suite covers option validation, presets, value semantics,
+`ExifMetadata` normalisation, and the `MediaPicker` facade against
+`FakeMediaPickerPlatform` (capability gating, format/trim rejection,
+pending-result states, thumbnails, asset management, error classification).
+The browser suite runs the real web backend (`OffscreenCanvas`, blob URLs,
+WebP, JPEG EXIF parser, recorded-WebM video thumbnails) in Chrome under both
+dart2js and dart2wasm. The native integration suite (16 tests) exercises
+resizing/re-encoding, HEIC/WebP capability gating, EXIF read/write, passthrough
+copy, `processFile`/`processUri`, `generateThumbnail`, video trimming and
+frame extraction, `deleteAsset`/`saveAsset`, `clearCache`, validation and error
 paths through the real Nitro FFI bridge on macOS, iOS and Android.
+
+CI (`.github/workflows/ci.yml`) runs analysis, unit tests, browser tests,
+macOS/iOS/Android integration suites, Windows and Linux builds, and a pub.dev
+dry run.
 
 ## License
 

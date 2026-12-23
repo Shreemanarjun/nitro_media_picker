@@ -93,6 +93,15 @@ public:
         throw std::runtime_error("Not implemented: clearCache");
     }
 
+    void videoThumbnail(const std::string& path, int64_t timeMs, int64_t maxDimension, NitroError* _nitro_err, int64_t dartPort) override {
+        // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
+        // TODO: post result via Dart_PostCObject_DL(dartPort, ...)
+        // Nullable result? Post EITHER Dart_CObject_kNull OR kInt64 with
+        // value 0 — both decode to Dart null. Non-nullable results must
+        // always post a real encoded value.
+        throw std::runtime_error("Not implemented: videoThumbnail");
+    }
+
     void processEncodedImage(const uint8_t* data, size_t data_length, const std::string& fileExtension, NitroCppBuffer options, NitroError* _nitro_err, int64_t dartPort) override {
         // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
         // TODO: post result via Dart_PostCObject_DL(dartPort, ...)

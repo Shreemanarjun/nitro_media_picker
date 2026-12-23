@@ -18,16 +18,25 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
     // MARK: - Camera availability
 
     public func capabilities() async throws -> NativeCapabilities {
+        var orderedSelection = false
+        if #available(iOS 15.0, *) {
+            orderedSelection = true
+        }
         return NativeCapabilities(
             canPick: true,
             canCapture: isCameraAvailable(),
             supportsVideo: true,
             supportsMultiSelect: true,
-            // PHPickerResult order is not guaranteed to be selection order.
-            supportsOrderedSelection: false,
+            // PHPickerConfiguration.selection = .ordered on iOS 15+ preserves
+            // selection order.
+            supportsOrderedSelection: orderedSelection,
             supportsHeicOutput: true,
+            supportsWebpOutput: false,
+            supportsVideoThumbnails: true,
+            supportsVideoTrimming: true,
             supportsPendingResult: false,
-            supportsExif: true
+            supportsExif: true,
+            supportsExifWrite: true
         )
     }
 
@@ -116,7 +125,11 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
         return try await mpProcessConcurrently(inputs) { input in
             defer { try? FileManager.default.removeItem(at: input.url) }
             if input.kind == .video {
-                return try await MPVideoProcessor.copyAndInspect(url: input.url, assetId: input.assetId)
+                return try await MPVideoProcessor.copyAndInspect(
+                    url: input.url,
+                    assetId: input.assetId,
+                    maxDurationMs: options.maxVideoDurationMs
+                )
             }
             return try MPImageProcessor.processFile(url: input.url, options: options, assetId: input.assetId)
         }
@@ -205,7 +218,8 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             maxHeight: options.maxHeight,
             quality: options.quality,
             format: options.format,
-            includeExif: options.includeExif
+            includeExif: options.includeExif,
+            maxVideoDurationMs: options.maxVideoDurationMs
         )
 
         let result = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SystemPickerResult, Error>) in
@@ -243,7 +257,10 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
             guard let url = result.url else {
                 throw MPErrors.make("E_PROCESSING_FAILED", "The camera returned no video")
             }
-            let media = try await MPVideoProcessor.copyAndInspect(url: url)
+            let media = try await MPVideoProcessor.copyAndInspect(
+                url: url,
+                maxDurationMs: options.maxVideoDurationMs
+            )
             return [media]
         }
         return try await processPickedImageOrURL(image: result.image, url: result.url, assetId: "", pickOptions: pickOptions)
@@ -287,7 +304,11 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
         if let url = url {
             let ext = url.pathExtension.lowercased()
             if MPKinds.isVideo(ext) {
-                let media = try await MPVideoProcessor.copyAndInspect(url: url, assetId: assetId)
+                let media = try await MPVideoProcessor.copyAndInspect(
+                    url: url,
+                    assetId: assetId,
+                    maxDurationMs: pickOptions.maxVideoDurationMs
+                )
                 return [media]
             }
             let scoped = url.startAccessingSecurityScopedResource()
@@ -314,6 +335,10 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
         return []
     }
 
+    public func videoThumbnail(path: String, timeMs: Int64, maxDimension: Int64) async throws -> PickedMedia {
+        return try await mpWriteVideoThumbnail(path: path, timeMs: timeMs, maxDimension: maxDimension)
+    }
+
     public func clearCache() async throws -> Int64 {
         return try MPCache.clear()
     }
@@ -333,7 +358,10 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @un
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let ext = url.pathExtension.lowercased()
         if MPKinds.isVideo(ext) {
-            return try await MPVideoProcessor.copyAndInspect(url: url)
+            return try await MPVideoProcessor.copyAndInspect(
+                url: url,
+                maxDurationMs: options.maxVideoDurationMs
+            )
         }
         return try MPImageProcessor.processFile(url: url, options: options)
     }

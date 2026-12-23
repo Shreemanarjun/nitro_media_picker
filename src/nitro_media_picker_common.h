@@ -112,8 +112,12 @@ inline NativeCapabilities makeCapabilities(bool canCapture, bool supportsExif) {
     c.supportsMultiSelect = true;
     c.supportsOrderedSelection = false;
     c.supportsHeicOutput = false;
+    c.supportsWebpOutput = false;
+    c.supportsVideoThumbnails = false;
+    c.supportsVideoTrimming = false;
     c.supportsPendingResult = false;
     c.supportsExif = supportsExif;
+    c.supportsExifWrite = false;
     return c;
 }
 

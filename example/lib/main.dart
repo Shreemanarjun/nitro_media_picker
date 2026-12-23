@@ -81,7 +81,8 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
       if (!mounted) return;
       setState(() {
         _caps = caps;
-        _status = '${caps.platform}: pick=${caps.canPick} '
+        _status =
+            '${caps.platform}: pick=${caps.canPick} '
             'capture=${caps.canCapture} heic=${caps.supportsHeicOutput} '
             'pending=${caps.supportsPendingResult}';
       });
@@ -112,8 +113,10 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SelectableText(_status,
-                style: Theme.of(context).textTheme.titleMedium),
+            SelectableText(
+              _status,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -123,35 +126,35 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
                   onPressed: !canPick
                       ? null
                       : () => _run(
-                            'Pick photo',
-                            () => pickMedia(
-                              const PickMediaOptions(
-                                processing: ImageProcessingOptions(
-                                  maxWidth: 1600,
-                                  maxHeight: 1600,
-                                  quality: 0.85,
-                                ),
+                          'Pick photo',
+                          () => pickMedia(
+                            const PickMediaOptions(
+                              processing: MediaProcessingOptions(
+                                maxWidth: 1600,
+                                maxHeight: 1600,
+                                quality: 0.85,
                               ),
                             ),
                           ),
+                        ),
                   child: const Text('Pick photo'),
                 ),
                 FilledButton(
                   onPressed: !canPick
                       ? null
                       : () => _run(
-                            'Pick media',
-                            () => pickMedia(
-                              const PickMediaOptions(
-                                mediaKinds: [MediaKind.image, MediaKind.video],
-                                selectionLimit: 5,
-                                processing: ImageProcessingOptions(
-                                  maxWidth: 2048,
-                                  format: OutputFormat.jpeg,
-                                ),
+                          'Pick media',
+                          () => pickMedia(
+                            const PickMediaOptions(
+                              mediaKinds: [MediaKind.image, MediaKind.video],
+                              selectionLimit: 5,
+                              processing: MediaProcessingOptions(
+                                maxWidth: 2048,
+                                format: OutputFormat.jpeg,
                               ),
                             ),
                           ),
+                        ),
                   child: const Text('Pick media (up to 5)'),
                 ),
                 if (canHeic)
@@ -159,16 +162,16 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
                     onPressed: !canPick
                         ? null
                         : () => _run(
-                              'Pick HEIC',
-                              () => pickMedia(
-                                const PickMediaOptions(
-                                  processing: ImageProcessingOptions(
-                                    maxWidth: 2048,
-                                    format: OutputFormat.heic,
-                                  ),
+                            'Pick HEIC',
+                            () => pickMedia(
+                              const PickMediaOptions(
+                                processing: MediaProcessingOptions(
+                                  maxWidth: 2048,
+                                  format: OutputFormat.heic,
                                 ),
                               ),
                             ),
+                          ),
                     child: const Text('Pick photo as HEIC'),
                   ),
                 OutlinedButton(
@@ -178,32 +181,34 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
                 OutlinedButton(
                   onPressed: canCapture
                       ? () => _run(
-                            'Take photo',
-                            () => captureMedia(
-                              const CaptureMediaOptions(
-                                processing: ImageProcessingOptions(
-                                  maxWidth: 1600,
-                                  maxHeight: 1600,
-                                ),
+                          'Take photo',
+                          () => captureMedia(
+                            const CaptureMediaOptions(
+                              processing: MediaProcessingOptions(
+                                maxWidth: 1600,
+                                maxHeight: 1600,
                               ),
                             ),
-                          )
+                          ),
+                        )
                       : null,
-                  child: Text(caps == null
-                      ? 'Take photo'
-                      : 'Take photo${caps.canCapture ? '' : ' (unsupported)'}'),
+                  child: Text(
+                    caps == null
+                        ? 'Take photo'
+                        : 'Take photo${caps.canCapture ? '' : ' (unsupported)'}',
+                  ),
                 ),
                 OutlinedButton(
                   onPressed: canVideo
                       ? () => _run(
-                            'Record video',
-                            () => captureMedia(
-                              const CaptureMediaOptions(
-                                kind: MediaKind.video,
-                                maxDuration: Duration(seconds: 15),
-                              ),
+                          'Record video',
+                          () => captureMedia(
+                            const CaptureMediaOptions(
+                              kind: MediaKind.video,
+                              maxDuration: Duration(seconds: 15),
                             ),
-                          )
+                          ),
+                        )
                       : null,
                   child: const Text('Record video'),
                 ),

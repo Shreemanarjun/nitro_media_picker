@@ -26,7 +26,7 @@ endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/native/nitro_libcxx.cmake" OPTIONAL)
 
 set(NITRO_NATIVE "${CMAKE_CURRENT_SOURCE_DIR}/native")
-# NITRO_LINK_SPEC_CHECKSUM 1e76afb6a4a519b7
+# NITRO_LINK_SPEC_CHECKSUM 3fb43b926aa69a2f
 set(GENERATED_CPP "${CMAKE_CURRENT_SOURCE_DIR}/../lib/src/generated/cpp")
 
 add_library(nitro_media_picker SHARED
@@ -36,11 +36,10 @@ add_library(nitro_media_picker SHARED
 )
 
 if(NOT ANDROID)
-  if(DEFINED NITRO_IMPL_SRC_nitro_media_picker)
-    target_sources(nitro_media_picker PRIVATE "${NITRO_IMPL_SRC_nitro_media_picker}")
-  else()
-    target_sources(nitro_media_picker PRIVATE "HybridNitroMediaPicker.cpp")
+  if(NOT DEFINED NITRO_IMPL_SRC_nitro_media_picker)
+    message(FATAL_ERROR "NITRO_IMPL_SRC_nitro_media_picker is not set — the platform CMakeLists (windows/ or linux/) must point it at its src/HybridNitroMediaPicker.cpp")
   endif()
+  target_sources(nitro_media_picker PRIVATE "${NITRO_IMPL_SRC_nitro_media_picker}")
 endif()
 target_include_directories(nitro_media_picker PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"

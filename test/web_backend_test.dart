@@ -4,6 +4,7 @@
 @TestOn('browser')
 library;
 
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:typed_data';
 
@@ -14,13 +15,13 @@ import 'package:web/web.dart' as web;
 
 Future<Uint8List> _encodeCanvas(int width, int height, String type) async {
   final canvas = web.OffscreenCanvas(width, height);
-  final ctx =
-      canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D;
+  final ctx = canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D;
   ctx.fillStyle = '#3366CC'.toJS;
   ctx.fillRect(0, 0, width.toDouble(), height.toDouble());
-  final blob = await canvas
-      .convertToBlob(web.ImageEncodeOptions(type: type, quality: 0.9))
-      .toDart;
+  final blob =
+      await canvas
+          .convertToBlob(web.ImageEncodeOptions(type: type, quality: 0.9))
+          .toDart;
   final buffer = await blob.arrayBuffer().toDart;
   return buffer.toDart.asUint8List();
 }
@@ -30,8 +31,12 @@ Uint8List _withExifMake(Uint8List jpeg) {
   final make = 'NitroTest'.codeUnits.followedBy([0]).toList();
   final tiff = <int>[];
   void u16(int v) => tiff.addAll([v & 0xFF, (v >> 8) & 0xFF]);
-  void u32(int v) => tiff.addAll(
-      [v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF]);
+  void u32(int v) => tiff.addAll([
+    v & 0xFF,
+    (v >> 8) & 0xFF,
+    (v >> 16) & 0xFF,
+    (v >> 24) & 0xFF,
+  ]);
   tiff.addAll([0x49, 0x49]); // little endian
   u16(42);
   u32(8); // IFD0 offset
@@ -54,28 +59,34 @@ void main() {
 
   setUp(() => platform = createPlatform());
 
-  test('createPlatform returns the web backend with honest capabilities',
-      () async {
-    final caps = await platform.capabilities();
-    expect(caps.platform, 'web');
-    expect(caps.canPick, isTrue);
-    expect(caps.canCapture, isTrue);
-    expect(caps.supportsVideo, isTrue);
-    expect(caps.supportsMultiSelect, isTrue);
-    expect(caps.supportsOrderedSelection, isFalse);
-    expect(caps.supportsHeicOutput, isFalse);
-    expect(caps.supportsPendingResult, isFalse);
-    expect(caps.supportsExif, isTrue);
-    expect(platform.hasPendingPick, isFalse);
-    expect(await platform.takePendingResult(Duration.zero), isNull);
-  });
+  test(
+    'createPlatform returns the web backend with honest capabilities',
+    () async {
+      final caps = await platform.capabilities();
+      expect(caps.platform, 'web');
+      expect(caps.canPick, isTrue);
+      expect(caps.canCapture, isTrue);
+      expect(caps.supportsVideo, isTrue);
+      expect(caps.supportsMultiSelect, isTrue);
+      expect(caps.supportsOrderedSelection, isFalse);
+      expect(caps.supportsHeicOutput, isFalse);
+      expect(caps.supportsWebpOutput, isTrue);
+      expect(caps.supportsVideoThumbnails, isTrue);
+      expect(caps.supportsVideoTrimming, isFalse);
+      expect(caps.supportsPendingResult, isFalse);
+      expect(caps.supportsExif, isTrue);
+      expect(caps.supportsExifWrite, isFalse);
+      expect(platform.hasPendingPick, isFalse);
+      expect(await platform.takePendingResult(Duration.zero), isNull);
+    },
+  );
 
   test('processBytes resizes and re-encodes PNG to JPEG in memory', () async {
     final png = await _encodeCanvas(200, 100, 'image/png');
     final asset = await platform.processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
+      const MediaProcessingOptions(
         maxWidth: 100,
         quality: 0.9,
         format: OutputFormat.jpeg,
@@ -96,25 +107,30 @@ void main() {
     expect((await asset.readBytes()).length, asset.fileSize);
   });
 
-  test('original format with no size limit passes bytes through untouched',
-      () async {
-    final png = await _encodeCanvas(120, 60, 'image/png');
-    final asset = await platform.processBytes(
-        png, 'png', const ImageProcessingOptions());
-    expect(asset.mimeType, 'image/png');
-    expect(asset.width, 120);
-    expect(asset.height, 60);
-    expect(asset.fileSize, png.length);
-    expect(asset.fileName, 'image.png');
-    expect(await asset.readBytes(), png);
-  });
+  test(
+    'original format with no size limit passes bytes through untouched',
+    () async {
+      final png = await _encodeCanvas(120, 60, 'image/png');
+      final asset = await platform.processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(),
+      );
+      expect(asset.mimeType, 'image/png');
+      expect(asset.width, 120);
+      expect(asset.height, 60);
+      expect(asset.fileSize, png.length);
+      expect(asset.fileName, 'image.png');
+      expect(await asset.readBytes(), png);
+    },
+  );
 
   test('resize keeps PNG for original and never upscales', () async {
     final png = await _encodeCanvas(200, 100, 'image/png');
     final small = await platform.processBytes(
       png,
       'png',
-      const ImageProcessingOptions(maxWidth: 64),
+      const MediaProcessingOptions(maxWidth: 64),
     );
     expect(small.mimeType, 'image/png');
     expect(small.width, 64);
@@ -123,8 +139,11 @@ void main() {
     final unchanged = await platform.processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
-          maxWidth: 1000, maxHeight: 1000, format: OutputFormat.jpeg),
+      const MediaProcessingOptions(
+        maxWidth: 1000,
+        maxHeight: 1000,
+        format: OutputFormat.jpeg,
+      ),
     );
     expect(unchanged.width, 200);
     expect(unchanged.height, 100);
@@ -136,7 +155,7 @@ void main() {
     final tall = await platform.processBytes(
       png,
       'png',
-      const ImageProcessingOptions(maxHeight: 50, format: OutputFormat.png),
+      const MediaProcessingOptions(maxHeight: 50, format: OutputFormat.png),
     );
     expect(tall.mimeType, 'image/png');
     expect(tall.width, 100);
@@ -148,25 +167,28 @@ void main() {
     final withExif = await platform.processBytes(
       png,
       'png',
-      const ImageProcessingOptions(includeExif: true),
+      const MediaProcessingOptions(includeExif: true),
     );
     expect(withExif.exif, isNotNull);
-    expect(withExif.exif!['ImageWidth'], 40);
-    expect(withExif.exif!['ImageHeight'], 30);
+    expect(withExif.exif!.width, 40);
+    expect(withExif.exif!.height, 30);
     final withoutExif = await platform.processBytes(
-        png, 'png', const ImageProcessingOptions());
+      png,
+      'png',
+      const MediaProcessingOptions(),
+    );
     expect(withoutExif.exif, isNull);
 
     final jpeg = _withExifMake(await _encodeCanvas(32, 16, 'image/jpeg'));
     final parsed = await platform.processBytes(
       jpeg,
       'jpg',
-      const ImageProcessingOptions(includeExif: true),
+      const MediaProcessingOptions(includeExif: true),
     );
     expect(parsed.mimeType, 'image/jpeg');
     expect(parsed.width, 32);
     expect(parsed.height, 16);
-    expect(parsed.exif!['Make'], 'NitroTest');
+    expect(parsed.exif!.make, 'NitroTest');
   });
 
   test('HEIC is rejected instead of silently writing JPEG', () async {
@@ -175,30 +197,46 @@ void main() {
       platform.processBytes(
         png,
         'png',
-        const ImageProcessingOptions(format: OutputFormat.heic),
+        const MediaProcessingOptions(format: OutputFormat.heic),
       ),
-      throwsA(isA<MediaPickerException>().having(
-          (e) => e.code, 'code', MediaPickerErrorCode.unsupportedFormat)),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.unsupportedFormat,
+        ),
+      ),
     );
   });
 
   test('processFile is unsupported and points at processBytes', () async {
     await expectLater(
-      platform.processFile('/tmp/nope.jpg', const ImageProcessingOptions()),
-      throwsA(isA<MediaPickerException>()
-          .having((e) => e.code, 'code',
-              MediaPickerErrorCode.unsupportedOperation)
-          .having((e) => e.message, 'message', contains('processBytes'))
-          .having((e) => e.isUnsupported, 'isUnsupported', isTrue)),
+      platform.processFile('/tmp/nope.jpg', const MediaProcessingOptions()),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.unsupportedOperation,
+            )
+            .having((e) => e.message, 'message', contains('processBytes'))
+            .having((e) => e.isUnsupported, 'isUnsupported', isTrue),
+      ),
     );
   });
 
   test('clearCache revokes blob URLs and is idempotent', () async {
     final png = await _encodeCanvas(20, 20, 'image/png');
-    final a = await platform
-        .processBytes(png, 'png', const ImageProcessingOptions());
+    final a = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(),
+    );
     final b = await platform.processBytes(
-        png, 'png', const ImageProcessingOptions(format: OutputFormat.jpeg));
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
     expect(a.uri, startsWith('blob:'));
     expect(b.uri, startsWith('blob:'));
     final removed = await platform.clearCache();
@@ -206,32 +244,240 @@ void main() {
     expect(await platform.clearCache(), 0);
   });
 
-  test('MediaPicker facade gates HEIC, validates and caches capabilities',
-      () async {
-    final picker = MediaPicker(platform: WebMediaPickerPlatform());
-    final caps = await picker.capabilities;
-    expect(caps.platform, 'web');
-    expect(await picker.capabilities, same(caps));
+  test('processUri fetches a blob URL through the pipeline', () async {
+    final png = await _encodeCanvas(80, 40, 'image/png');
+    final blob = web.Blob(
+      [png.toJS].toJS,
+      web.BlobPropertyBag(type: 'image/png'),
+    );
+    final url = web.URL.createObjectURL(blob);
+    try {
+      final asset = await platform.processUri(
+        url,
+        const MediaProcessingOptions(maxWidth: 40, format: OutputFormat.jpeg),
+      );
+      expect(asset.mimeType, 'image/jpeg');
+      expect(asset.width, 40);
+      expect(asset.height, 20);
+      expect(asset.path, isNull);
+      expect((await asset.readBytes()).length, asset.fileSize);
+    } finally {
+      web.URL.revokeObjectURL(url);
+    }
     await expectLater(
-      picker.processBytes(
-        Uint8List(1),
-        'png',
-        const ImageProcessingOptions(format: OutputFormat.heic),
+      platform.processUri(
+        'https://example.invalid/never.png',
+        const MediaProcessingOptions(),
       ),
-      throwsA(isA<MediaPickerException>().having(
-          (e) => e.code, 'code', MediaPickerErrorCode.unsupportedFormat)),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.processingFailed,
+        ),
+      ),
     );
-    await expectLater(
-      picker.pick(const PickMediaOptions(
-          processing: ImageProcessingOptions(format: OutputFormat.heic))),
-      throwsA(isA<MediaPickerException>().having(
-          (e) => e.code, 'code', MediaPickerErrorCode.unsupportedFormat)),
-    );
-    await expectLater(
-      picker.pick(const PickMediaOptions(selectionLimit: 0)),
-      throwsA(isA<MediaPickerException>().having(
-          (e) => e.code, 'code', MediaPickerErrorCode.invalidOptions)),
-    );
-    expect(await picker.getPendingResult(), isNull);
   });
+
+  test('webp output is encoded as WebP when the browser supports it', () async {
+    final png = await _encodeCanvas(60, 30, 'image/png');
+    final asset = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(maxWidth: 30, format: OutputFormat.webp),
+    );
+    expect(asset.mimeType, 'image/webp');
+    expect(asset.width, 30);
+    expect(asset.height, 15);
+    expect(asset.fileName, endsWith('.webp'));
+    final bytes = await asset.readBytes();
+    // RIFF....WEBP
+    expect(bytes.sublist(0, 4), [0x52, 0x49, 0x46, 0x46]);
+    expect(bytes.sublist(8, 12), [0x57, 0x45, 0x42, 0x50]);
+  });
+
+  test('deleteAsset revokes one blob URL and is idempotent', () async {
+    await platform.clearCache();
+    final png = await _encodeCanvas(10, 10, 'image/png');
+    final keep = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(),
+    );
+    final gone = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    await platform.deleteAsset(gone);
+    await platform.deleteAsset(gone);
+    expect(await platform.clearCache(), 1);
+    expect(keep.uri, startsWith('blob:'));
+  });
+
+  test(
+    'generateThumbnail returns a JPEG image and cleans up its blob',
+    () async {
+      await platform.clearCache();
+      final png = await _encodeCanvas(200, 100, 'image/png');
+      final picker = MediaPicker(platform: WebMediaPickerPlatform());
+      // Keep only one source blob, then generate a thumbnail.
+      final source2 = await platform.processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(),
+      );
+      final thumb = await picker.generateThumbnail(source2, maxDimension: 64);
+      expect(thumb.length, greaterThan(0));
+      expect(thumb.sublist(0, 2), [0xFF, 0xD8]); // JPEG SOI
+      expect(thumb.length, lessThan(source2.fileSize));
+      // The temporary thumbnail blob was deleted; only the source remains.
+      expect(await platform.clearCache(), 1);
+    },
+  );
+
+  test('videoThumbnail extracts a frame from a recorded WebM', () async {
+    final videoBytes = await _makeWebm();
+    final blob = web.Blob(
+      [videoBytes.toJS].toJS,
+      web.BlobPropertyBag(type: 'video/webm'),
+    );
+    final url = web.URL.createObjectURL(blob);
+    try {
+      final asset = PickedAsset(
+        path: null,
+        uri: url,
+        kind: MediaKind.video,
+        mimeType: 'video/webm',
+        width: 64,
+        height: 48,
+        fileSize: videoBytes.length,
+        fileName: 'clip.webm',
+        durationMs: 300,
+      );
+      final thumb = await platform.videoThumbnail(
+        asset,
+        maxDimension: 32,
+        timeMs: 0,
+      );
+      expect(thumb.sublist(0, 2), [0xFF, 0xD8]); // JPEG SOI
+      // Decode the thumbnail and inspect its pixel size and colour.
+      final thumbBlob = web.Blob(
+        [thumb.toJS].toJS,
+        web.BlobPropertyBag(type: 'image/jpeg'),
+      );
+      final thumbUrl = web.URL.createObjectURL(thumbBlob);
+      try {
+        final img =
+            web.HTMLImageElement()
+              ..src = thumbUrl
+              ..decoding = 'async';
+        await img.decode().toDart;
+        expect(img.naturalWidth, 32);
+        expect(img.naturalHeight, 24);
+        final canvas = web.OffscreenCanvas(32, 24);
+        final ctx =
+            canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D;
+        ctx.drawImage(img, 0, 0);
+        final pixel = ctx.getImageData(16, 12, 1, 1).data;
+        expect(pixel.toDart[0], greaterThan(150)); // red frame (#FF0000)
+      } finally {
+        web.URL.revokeObjectURL(thumbUrl);
+      }
+    } finally {
+      web.URL.revokeObjectURL(url);
+    }
+  });
+
+  test(
+    'MediaPicker facade gates HEIC, validates and caches capabilities',
+    () async {
+      final picker = MediaPicker(platform: WebMediaPickerPlatform());
+      final caps = await picker.capabilities;
+      expect(caps.platform, 'web');
+      expect(await picker.capabilities, same(caps));
+      await expectLater(
+        picker.processBytes(
+          Uint8List(1),
+          'png',
+          const MediaProcessingOptions(format: OutputFormat.heic),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+      await expectLater(
+        picker.pick(
+          const PickMediaOptions(
+            processing: MediaProcessingOptions(format: OutputFormat.heic),
+          ),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+      await expectLater(
+        picker.pick(const PickMediaOptions(selectionLimit: 0)),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.invalidOptions,
+          ),
+        ),
+      );
+      expect(await picker.getPendingResult(), isNull);
+    },
+  );
+}
+
+Future<Uint8List> _makeWebm() async {
+  final canvas =
+      web.HTMLCanvasElement()
+        ..width = 64
+        ..height = 48;
+  canvas.style.display = 'none';
+  web.document.body?.appendChild(canvas);
+  final ctx = canvas.getContext('2d') as web.CanvasRenderingContext2D;
+  ctx.fillStyle = '#FF0000'.toJS;
+  ctx.fillRect(0, 0, 64, 48);
+  final stream = canvas.captureStream(10);
+  final mime =
+      web.MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+          ? 'video/webm;codecs=vp8'
+          : 'video/webm';
+  final recorder = web.MediaRecorder(
+    stream,
+    web.MediaRecorderOptions(mimeType: mime),
+  );
+  final chunks = <web.Blob>[];
+  final done = Completer<void>();
+  recorder.addEventListener(
+    'dataavailable',
+    ((web.BlobEvent e) {
+      if (e.data.size > 0) chunks.add(e.data);
+    }).toJS,
+  );
+  recorder.addEventListener(
+    'stop',
+    ((web.Event _) {
+      if (!done.isCompleted) done.complete();
+    }).toJS,
+  );
+  recorder.start();
+  await Future<void>.delayed(const Duration(milliseconds: 350));
+  recorder.stop();
+  await done.future.timeout(const Duration(seconds: 10));
+  canvas.remove();
+  final blob = web.Blob(chunks.toJS, web.BlobPropertyBag(type: 'video/webm'));
+  final buffer = await blob.arrayBuffer().toDart;
+  return buffer.toDart.asUint8List();
 }

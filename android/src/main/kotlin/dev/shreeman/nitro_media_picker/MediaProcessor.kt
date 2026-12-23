@@ -4,7 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
+import android.os.Build
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
@@ -25,6 +29,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
@@ -209,7 +214,13 @@ internal object MediaProcessor {
         }
     }
 
-    private fun videoFromFile(context: Context, source: File, ext: String, mime: String): PickedMedia {
+    private fun videoFromFile(
+        context: Context,
+        source: File,
+        ext: String,
+        mime: String,
+        maxDurationMs: Long = 0L,
+    ): PickedMedia {
         val dest = uniqueFile(context, ext)
         try {
             copyFileKernel(source, dest)
@@ -217,20 +228,204 @@ internal object MediaProcessor {
             dest.delete()
             throw err("E_PROCESSING_FAILED", "Could not copy video: ${e.message}")
         }
-        val (w, h, duration) = videoMetadata(dest)
+        return finalizeVideo(context, dest, mime, maxDurationMs)
+    }
+
+    /**
+     * Applies an optional duration limit to a video already copied into the
+     * cache folder and builds the result. Trimming remuxes samples without
+     * re-encoding (MediaExtractor + MediaMuxer), cutting on a video keyframe
+     * so the result starts cleanly.
+     */
+    private fun finalizeVideo(
+        context: Context,
+        source: File,
+        mime: String,
+        maxDurationMs: Long,
+        assetId: String = "",
+    ): PickedMedia {
+        var out = source
+        if (maxDurationMs > 0) {
+            val (_, _, duration) = videoMetadata(out)
+            if (duration > maxDurationMs) {
+                val trimmed = trimVideo(context, out, maxDurationMs)
+                out.delete()
+                out = trimmed
+            }
+        }
+        val (w, h, duration) = videoMetadata(out)
         return PickedMedia(
-            path = dest.absolutePath,
-            uri = Uri.fromFile(dest).toString(),
+            path = out.absolutePath,
+            uri = Uri.fromFile(out).toString(),
             kind = NativeMediaKind.VIDEO,
             mimeType = mime,
             width = w,
             height = h,
-            fileSize = dest.length(),
-            fileName = dest.name,
+            fileSize = out.length(),
+            fileName = out.name,
             durationMs = duration,
-            assetId = "",
+            assetId = assetId,
             exifJson = "",
         )
+    }
+
+    /** Remuxes [source] up to [maxDurationMs]; returns a new cache file. */
+    private fun trimVideo(context: Context, source: File, maxDurationMs: Long): File {
+        val extension = source.extension.ifEmpty { "mp4" }
+        val dest = uniqueFile(context, extension)
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(source.absolutePath)
+            val trackCount = extractor.trackCount
+            val formatByTrack = HashMap<Int, MediaFormat>()
+            var rotation = 0
+            for (i in 0 until trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
+                if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    rotation = format.getInteger(MediaFormat.KEY_ROTATION)
+                }
+                formatByTrack[i] = format
+            }
+            if (formatByTrack.isEmpty()) {
+                throw err("E_PROCESSING_FAILED", "Video has no decodable tracks")
+            }
+            // First pass: find the last video keyframe at or before the limit
+            // so the cut lands on a clean GOP boundary. Fall back to the raw
+            // limit when only the first keyframe (time 0) is inside it.
+            val limitUs = maxDurationMs * 1000L
+            var keyframeCutUs = -1L
+            var firstSampleUs = -1L
+            for (i in formatByTrack.keys) {
+                extractor.unselectTrack(i)
+            }
+            for (i in formatByTrack.keys) extractor.selectTrack(i)
+            while (true) {
+                val track = extractor.sampleTrackIndex
+                if (track < 0) break
+                val timeUs = extractor.sampleTime
+                if (timeUs < 0 || timeUs > limitUs) break
+                if (firstSampleUs < 0) firstSampleUs = timeUs
+                if (formatByTrack[track]?.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true &&
+                    (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                ) {
+                    keyframeCutUs = timeUs
+                }
+                if (!extractor.advance()) break
+            }
+            val cutUs = if (keyframeCutUs > (firstSampleUs.coerceAtLeast(0))) keyframeCutUs else limitUs
+            // Second pass: copy samples up to the cut point.
+            extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            val mux = MediaMuxer(dest.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mux
+            val muxTrackBySource = HashMap<Int, Int>()
+            for ((sourceTrack, format) in formatByTrack) {
+                muxTrackBySource[sourceTrack] = mux.addTrack(format)
+            }
+            if (rotation != 0) mux.setOrientationHint(rotation)
+            mux.start()
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val info = android.media.MediaCodec.BufferInfo()
+            while (true) {
+                val track = extractor.sampleTrackIndex
+                if (track < 0) break
+                val timeUs = extractor.sampleTime
+                if (timeUs < 0 || timeUs >= cutUs) break
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                val muxTrack = muxTrackBySource[track]
+                if (muxTrack != null) {
+                    info.offset = 0
+                    info.size = size
+                    info.presentationTimeUs = timeUs
+                    info.flags = extractor.sampleFlags
+                    mux.writeSampleData(muxTrack, buffer, info)
+                }
+                if (!extractor.advance()) break
+            }
+            mux.stop()
+            muxer = null
+            mux.release()
+            if (!dest.exists() || dest.length() == 0L) {
+                throw err("E_PROCESSING_FAILED", "Could not trim video")
+            }
+            return dest
+        } catch (e: IllegalStateException) {
+            dest.delete()
+            throw e
+        } catch (e: Exception) {
+            dest.delete()
+            throw err("E_PROCESSING_FAILED", "Could not trim video: ${e.message}")
+        } finally {
+            try {
+                muxer?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** Extracts a JPEG frame from a video file for thumbnails. */
+    fun videoThumbnail(context: Context, path: String, timeMs: Long, maxDimension: Long): PickedMedia {
+        val file = File(path)
+        if (!file.exists()) throw err("E_PROCESSING_FAILED", "File not found: $path")
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val clampedMs = if (duration > 0) min(timeMs.coerceAtLeast(0), max(0L, duration - 1)) else timeMs.coerceAtLeast(0)
+            val frame = retriever.getFrameAtTime(clampedMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: throw err("E_PROCESSING_FAILED", "Could not extract a video frame")
+            val srcW = frame.width
+            val srcH = frame.height
+            if (srcW <= 0 || srcH <= 0) {
+                frame.recycle()
+                throw err("E_PROCESSING_FAILED", "Video frame has invalid dimensions")
+            }
+            val maxDim = max(1L, maxDimension)
+            val scale = min(1.0, maxDim.toDouble() / max(srcW, srcH).toDouble())
+            val tw = max(1, (srcW * scale).roundToInt())
+            val th = max(1, (srcH * scale).roundToInt())
+            val scaled = if (tw != srcW || th != srcH) Bitmap.createScaledBitmap(frame, tw, th, true) else frame
+            val dest = uniqueFile(context, "jpg")
+            val ok = try {
+                FileOutputStream(dest).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+            } finally {
+                if (scaled !== frame) scaled.recycle()
+                frame.recycle()
+            }
+            if (!ok) {
+                dest.delete()
+                throw err("E_PROCESSING_FAILED", "Could not encode video thumbnail")
+            }
+            return PickedMedia(
+                path = dest.absolutePath,
+                uri = Uri.fromFile(dest).toString(),
+                kind = NativeMediaKind.IMAGE,
+                mimeType = "image/jpeg",
+                width = tw.toLong(),
+                height = th.toLong(),
+                fileSize = dest.length(),
+                fileName = dest.name,
+                durationMs = 0,
+                assetId = "",
+                exifJson = "",
+            )
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw err("E_PROCESSING_FAILED", "Could not create video thumbnail: ${e.message}")
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     // MARK: - EXIF
@@ -249,8 +444,10 @@ internal object MediaProcessor {
         put(ExifInterface.TAG_MODEL, "Model")
         put(ExifInterface.TAG_DATETIME, "DateTime")
         put(ExifInterface.TAG_DATETIME_ORIGINAL, "DateTimeOriginal")
-        put(ExifInterface.TAG_IMAGE_WIDTH, "ImageWidth")
-        put(ExifInterface.TAG_IMAGE_LENGTH, "ImageHeight")
+        val widthAttr = exif.getAttribute(ExifInterface.TAG_IMAGE_WIDTH)?.toLongOrNull()
+        if (widthAttr != null && widthAttr > 0) map["ImageWidth"] = widthAttr.toString()
+        val heightAttr = exif.getAttribute(ExifInterface.TAG_IMAGE_LENGTH)?.toLongOrNull()
+        if (heightAttr != null && heightAttr > 0) map["ImageHeight"] = heightAttr.toString()
         put(ExifInterface.TAG_F_NUMBER, "FNumber")
         put(ExifInterface.TAG_EXPOSURE_TIME, "ExposureTime")
         put(ExifInterface.TAG_FOCAL_LENGTH, "FocalLength")
@@ -406,17 +603,37 @@ internal object MediaProcessor {
                 oriented = created
             }
 
+            if (options.format == NativeOutputFormat.HEIC) {
+                throw err("E_UNSUPPORTED_FORMAT", "HEIC output is not supported on Android")
+            }
             val outIsPng = options.format == NativeOutputFormat.PNG ||
                 (options.format == NativeOutputFormat.ORIGINAL && sourceMime.lowercase() == "image/png")
-            val outExt = if (outIsPng) "png" else "jpg"
-            val outMime = if (outIsPng) "image/png" else "image/jpeg"
+            val outIsWebp = options.format == NativeOutputFormat.WEBP
+            val outExt = when {
+                outIsPng -> "png"
+                outIsWebp -> "webp"
+                else -> "jpg"
+            }
+            val outMime = when {
+                outIsPng -> "image/png"
+                outIsWebp -> "image/webp"
+                else -> "image/jpeg"
+            }
             val dest = uniqueFile(context, outExt)
             val quality = (options.quality * 100.0).roundToInt().coerceIn(0, 100)
             val ok = FileOutputStream(dest).use { output ->
-                if (outIsPng) {
-                    scaledBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
-                } else {
-                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+                when {
+                    outIsPng -> scaledBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+                    outIsWebp -> {
+                        @Suppress("DEPRECATION")
+                        val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            Bitmap.CompressFormat.WEBP_LOSSY
+                        } else {
+                            Bitmap.CompressFormat.WEBP
+                        }
+                        scaledBitmap.compress(webpFormat, quality, output)
+                    }
+                    else -> scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
                 }
             }
             if (!ok) {
@@ -425,6 +642,13 @@ internal object MediaProcessor {
             }
             val outW = scaledBitmap.width.toLong()
             val outH = scaledBitmap.height.toLong()
+            if (options.includeExif && !outIsPng && !outIsWebp) {
+                try {
+                    copyExifToJpeg(bytes, dest, outW, outH)
+                } catch (_: Exception) {
+                    // Metadata writing is best effort; the image itself is valid.
+                }
+            }
             return PickedMedia(
                 path = dest.absolutePath,
                 uri = Uri.fromFile(dest).toString(),
@@ -444,6 +668,39 @@ internal object MediaProcessor {
         }
     }
 
+    private val exifWriteTags = arrayOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        "ISOSpeedRatings",
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_DATESTAMP,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+    )
+
+    /** Copies source EXIF tags onto a re-encoded JPEG, upright and resized. */
+    private fun copyExifToJpeg(sourceBytes: ByteArray, dest: File, width: Long, height: Long) {
+        val src = ExifInterface(ByteArrayInputStream(sourceBytes))
+        val dst = ExifInterface(dest.absolutePath)
+        for (tag in exifWriteTags) {
+            val value = src.getAttribute(tag) ?: continue
+            dst.setAttribute(tag, value)
+        }
+        dst.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, width.toString())
+        dst.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, height.toString())
+        dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        dst.saveAttributes()
+    }
+
     // MARK: - Public entry points
 
     fun processEncodedImage(
@@ -461,7 +718,7 @@ internal object MediaProcessor {
         if (!file.exists()) throw err("E_PROCESSING_FAILED", "File not found: $path")
         val ext = file.extension.lowercase()
         if (isVideoExt(ext)) {
-            return videoFromFile(context, file, ext, mimeFromExt(ext))
+            return videoFromFile(context, file, ext, mimeFromExt(ext), options.maxVideoDurationMs)
         }
         if (!file.canRead()) throw err("E_PROCESSING_FAILED", "File is not readable: $path")
         val bytes = try {
@@ -505,19 +762,11 @@ internal object MediaProcessor {
                 dest.delete()
                 throw e
             }
-            val (w, h, duration) = videoMetadata(dest)
-            return PickedMedia(
-                path = dest.absolutePath,
-                uri = Uri.fromFile(dest).toString(),
-                kind = NativeMediaKind.VIDEO,
-                mimeType = if (mime.startsWith("video/")) mime else mimeFromExt(resolvedExt),
-                width = w,
-                height = h,
-                fileSize = dest.length(),
-                fileName = dest.name,
-                durationMs = duration,
-                assetId = "",
-                exifJson = "",
+            return finalizeVideo(
+                context,
+                dest,
+                if (mime.startsWith("video/")) mime else mimeFromExt(resolvedExt),
+                options.maxVideoDurationMs,
             )
         }
         if (!options.allowImages) {
@@ -559,6 +808,7 @@ internal object MediaProcessor {
         .put("quality", options.quality)
         .put("format", options.format.name)
         .put("includeExif", options.includeExif)
+        .put("maxVideoDurationMs", options.maxVideoDurationMs)
 
     fun optionsFromJson(json: JSONObject): NativePickerOptions = NativePickerOptions(
         allowImages = json.optBoolean("allowImages", true),
@@ -574,6 +824,7 @@ internal object MediaProcessor {
             NativeOutputFormat.ORIGINAL
         },
         includeExif = json.optBoolean("includeExif", false),
+        maxVideoDurationMs = json.optLong("maxVideoDurationMs", 0),
     )
 
     fun pickedToJson(media: PickedMedia): JSONObject = JSONObject()

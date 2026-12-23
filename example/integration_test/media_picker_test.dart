@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:nitro_media_picker/nitro_media_picker.dart';
@@ -25,6 +26,58 @@ void main() {
     return data!.buffer.asUint8List();
   }
 
+  Future<Uint8List> makeJpeg(int width, int height) async {
+    final png = await makePng(width, height);
+    final jpeg = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg, quality: 1.0),
+    );
+    return jpeg.readBytes();
+  }
+
+  /// Splices an APP1 Exif segment (Make = [make]) into a valid JPEG.
+  Uint8List withExifMake(Uint8List jpeg, String make) {
+    final ascii = make.codeUnits.followedBy([0]).toList();
+    final tiff = <int>[];
+    void u16(int v) => tiff.addAll([v & 0xFF, (v >> 8) & 0xFF]);
+    void u32(int v) => tiff.addAll([
+      v & 0xFF,
+      (v >> 8) & 0xFF,
+      (v >> 16) & 0xFF,
+      (v >> 24) & 0xFF,
+    ]);
+    tiff.addAll([0x49, 0x49]); // little endian
+    u16(42);
+    u32(8); // IFD0 offset
+    u16(1); // one entry
+    u16(0x010F); // Make
+    u16(2); // ASCII
+    u32(ascii.length);
+    u32(8 + 2 + 12 + 4); // value offset
+    u32(0); // next IFD
+    tiff.addAll(ascii);
+    final payload = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00, ...tiff];
+    final len = payload.length + 2;
+    final app1 = [0xFF, 0xE1, (len >> 8) & 0xFF, len & 0xFF, ...payload];
+    return Uint8List.fromList([0xFF, 0xD8, ...app1, ...jpeg.skip(2)]);
+  }
+
+  Future<({int width, int height})> decodeSize(Uint8List bytes) async {
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    final image = frame.image;
+    final size = (width: image.width, height: image.height);
+    image.dispose();
+    codec.dispose();
+    return size;
+  }
+
+  Future<Uint8List> videoFixture() async {
+    final data = await rootBundle.load('assets/test_clip.mp4');
+    return data.buffer.asUint8List();
+  }
+
   String hostPlatform() {
     if (Platform.isAndroid) return 'android';
     if (Platform.isIOS) return 'ios';
@@ -39,12 +92,27 @@ void main() {
     expect(caps.canPick, isTrue);
     expect(caps.supportsVideo, isTrue);
     expect(caps.supportsMultiSelect, isTrue);
-    expect(caps.supportsOrderedSelection, isFalse);
     expect(caps.supportsHeicOutput, Platform.isMacOS || Platform.isIOS);
+    expect(caps.supportsWebpOutput, Platform.isAndroid);
+    expect(
+      caps.supportsVideoThumbnails,
+      Platform.isMacOS || Platform.isIOS || Platform.isAndroid,
+    );
+    expect(
+      caps.supportsVideoTrimming,
+      Platform.isMacOS || Platform.isIOS || Platform.isAndroid,
+    );
     expect(caps.supportsPendingResult, Platform.isAndroid);
     expect(caps.supportsExif, !Platform.isLinux);
+    expect(
+      caps.supportsExifWrite,
+      Platform.isMacOS || Platform.isIOS || Platform.isAndroid,
+    );
+    expect(caps.supportsOrderedSelection, Platform.isIOS);
     // Cached on second read.
     expect(await MediaPicker.instance.capabilities, same(caps));
+    // refresh returns an equal capability set.
+    expect(await MediaPicker.instance.refreshCapabilities(), caps);
   });
 
   testWidgets('option validation rejects bad values', (tester) async {
@@ -57,37 +125,96 @@ void main() {
       }
     }
 
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(quality: -0.1))));
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(quality: 2))));
     await expectInvalid(
-        () => pickMedia(const PickMediaOptions(mediaKinds: [])));
+      () => pickMedia(
+        const PickMediaOptions(
+          processing: MediaProcessingOptions(quality: -0.1),
+        ),
+      ),
+    );
     await expectInvalid(
-        () => pickMedia(const PickMediaOptions(selectionLimit: 0)));
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(maxWidth: 0))));
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(maxHeight: -5))));
+      () => pickMedia(
+        const PickMediaOptions(processing: MediaProcessingOptions(quality: 2)),
+      ),
+    );
     await expectInvalid(
-        () => captureMedia(const CaptureMediaOptions(maxDuration: Duration.zero)));
-    await expectInvalid(() => captureMedia(const CaptureMediaOptions(
-        processing: ImageProcessingOptions(quality: 1.5))));
-    await expectInvalid(() => captureMedia(const CaptureMediaOptions(
-        processing: ImageProcessingOptions(maxWidth: -1))));
-    await expectInvalid(() => processBytes(
-        Uint8List(0), 'png', const ImageProcessingOptions(quality: 9)));
-    await expectInvalid(() => processFile('/tmp/x.png',
-        const ImageProcessingOptions(maxHeight: 0)));
+      () => pickMedia(const PickMediaOptions(mediaKinds: [])),
+    );
+    await expectInvalid(
+      () => pickMedia(const PickMediaOptions(selectionLimit: 0)),
+    );
+    await expectInvalid(
+      () => pickMedia(
+        const PickMediaOptions(processing: MediaProcessingOptions(maxWidth: 0)),
+      ),
+    );
+    await expectInvalid(
+      () => pickMedia(
+        const PickMediaOptions(
+          processing: MediaProcessingOptions(maxHeight: -5),
+        ),
+      ),
+    );
+    await expectInvalid(
+      () => pickMedia(
+        const PickMediaOptions(
+          processing: MediaProcessingOptions(maxVideoDuration: Duration.zero),
+        ),
+      ),
+    );
+    await expectInvalid(
+      () => captureMedia(const CaptureMediaOptions(maxDuration: Duration.zero)),
+    );
+    await expectInvalid(
+      () => captureMedia(
+        const CaptureMediaOptions(
+          processing: MediaProcessingOptions(quality: 1.5),
+        ),
+      ),
+    );
+    await expectInvalid(
+      () => captureMedia(
+        const CaptureMediaOptions(
+          processing: MediaProcessingOptions(maxWidth: -1),
+        ),
+      ),
+    );
+    await expectInvalid(
+      () => processBytes(
+        Uint8List(0),
+        'png',
+        const MediaProcessingOptions(quality: 9),
+      ),
+    );
+    await expectInvalid(
+      () =>
+          processFile('/tmp/x.png', const MediaProcessingOptions(maxHeight: 0)),
+    );
+    await expectInvalid(
+      () => generateThumbnail(
+        PickedAsset(
+          path: '/tmp/x.png',
+          uri: 'file:///tmp/x.png',
+          kind: MediaKind.image,
+          mimeType: 'image/png',
+          width: 1,
+          height: 1,
+          fileSize: 1,
+          fileName: 'x.png',
+        ),
+        maxDimension: 0,
+      ),
+    );
   });
 
-  testWidgets('processBytes resizes and re-encodes PNG to JPEG',
-      (tester) async {
+  testWidgets('processBytes resizes and re-encodes PNG to JPEG', (
+    tester,
+  ) async {
     final png = await makePng(200, 100);
     final asset = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
+      const MediaProcessingOptions(
         maxWidth: 100,
         quality: 0.9,
         format: OutputFormat.jpeg,
@@ -97,6 +224,7 @@ void main() {
     expect(asset.mimeType, 'image/jpeg');
     expect(asset.width, 100);
     expect(asset.height, 50);
+    expect(asset.extension, 'jpg');
     expect(asset.fileName, endsWith('.jpg'));
     expect(asset.fileSize, greaterThan(0));
     expect(asset.durationMs, 0);
@@ -111,8 +239,9 @@ void main() {
     expect((await asset.readBytes()).length, asset.fileSize);
   });
 
-  testWidgets('original format with no size limit copies bytes untouched',
-      (tester) async {
+  testWidgets('original format with no size limit copies bytes untouched', (
+    tester,
+  ) async {
     final png = await makePng(120, 60);
     final asset = await processBytes(png, 'png');
     expect(asset.mimeType, 'image/png');
@@ -122,14 +251,15 @@ void main() {
     expect(File(asset.path!).readAsBytesSync(), png);
   });
 
-  testWidgets('original format keeps PNG when resizing and never upscales',
-      (tester) async {
+  testWidgets('original format keeps PNG when resizing and never upscales', (
+    tester,
+  ) async {
     final png = await makePng(200, 100);
 
     final small = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(maxWidth: 64),
+      const MediaProcessingOptions(maxWidth: 64),
     );
     expect(small.mimeType, 'image/png');
     expect(small.width, 64);
@@ -138,8 +268,11 @@ void main() {
     final unchangedDims = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
-          maxWidth: 1000, maxHeight: 1000, format: OutputFormat.jpeg),
+      const MediaProcessingOptions(
+        maxWidth: 1000,
+        maxHeight: 1000,
+        format: OutputFormat.jpeg,
+      ),
     );
     expect(unchangedDims.width, 200);
     expect(unchangedDims.height, 100);
@@ -148,7 +281,7 @@ void main() {
     final pngAgain = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(maxHeight: 50, format: OutputFormat.png),
+      const MediaProcessingOptions(maxHeight: 50, format: OutputFormat.png),
     );
     expect(pngAgain.mimeType, 'image/png');
     expect(pngAgain.width, 100);
@@ -162,7 +295,7 @@ void main() {
       final heic = await processBytes(
         png,
         'png',
-        const ImageProcessingOptions(format: OutputFormat.heic),
+        const MediaProcessingOptions(format: OutputFormat.heic),
       );
       expect(heic.mimeType, 'image/heic');
       expect(heic.fileName, endsWith('.heic'));
@@ -172,44 +305,148 @@ void main() {
         processBytes(
           png,
           'png',
-          const ImageProcessingOptions(format: OutputFormat.heic),
+          const MediaProcessingOptions(format: OutputFormat.heic),
         ),
-        throwsA(isA<MediaPickerException>().having(
-            (e) => e.code, 'code', MediaPickerErrorCode.unsupportedFormat)),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
       );
       await expectLater(
-        pickMedia(const PickMediaOptions(
-          processing: ImageProcessingOptions(format: OutputFormat.heic),
-        )),
-        throwsA(isA<MediaPickerException>().having(
-            (e) => e.code, 'code', MediaPickerErrorCode.unsupportedFormat)),
+        pickMedia(
+          const PickMediaOptions(
+            processing: MediaProcessingOptions(format: OutputFormat.heic),
+          ),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
       );
     }
   });
 
-  testWidgets('includeExif returns metadata and strips it when false',
-      (tester) async {
+  testWidgets('WebP output matches the reported capability', (tester) async {
+    final caps = await MediaPicker.instance.capabilities;
+    final png = await makePng(64, 32);
+    if (caps.supportsWebpOutput) {
+      final webp = await processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(format: OutputFormat.webp, quality: 0.8),
+      );
+      expect(webp.mimeType, 'image/webp');
+      expect(webp.fileName, endsWith('.webp'));
+      expect(webp.width, 64);
+      expect(webp.height, 32);
+      final bytes = await webp.readBytes();
+      expect(bytes.sublist(0, 4), [0x52, 0x49, 0x46, 0x46]); // RIFF
+      expect(bytes.sublist(8, 12), [0x57, 0x45, 0x42, 0x50]); // WEBP
+    } else {
+      await expectLater(
+        processBytes(
+          png,
+          'png',
+          const MediaProcessingOptions(format: OutputFormat.webp),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+      await expectLater(
+        pickMedia(
+          const PickMediaOptions(
+            processing: MediaProcessingOptions(format: OutputFormat.webp),
+          ),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+      await expectLater(
+        processFile(
+          '/tmp/not-reached.png',
+          const MediaProcessingOptions(format: OutputFormat.webp),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+    }
+  });
+
+  testWidgets('includeExif returns typed metadata and strips it when false', (
+    tester,
+  ) async {
     final png = await makePng(40, 30);
     final withExif = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(includeExif: true),
+      const MediaProcessingOptions(includeExif: true),
     );
     expect(withExif.exif, isNotNull);
-    expect(withExif.exif, isA<Map<String, dynamic>>());
+    expect(withExif.exif, isA<ExifMetadata>());
     // Apple reports PixelWidth/PixelHeight; Android only reports tags present
     // in the source (a generated PNG has none).
-    if (withExif.exif!.containsKey('PixelWidth')) {
-      expect(withExif.exif!['PixelWidth'], 40);
-      expect(withExif.exif!['PixelHeight'], 30);
+    if (withExif.exif!.width != null) {
+      expect(withExif.exif!.width, 40);
+      expect(withExif.exif!.height, 30);
     }
-
     final withoutExif = await processBytes(png, 'png');
     expect(withoutExif.exif, isNull);
   });
 
-  testWidgets('processFile processes a copy and never touches the original',
-      (tester) async {
+  testWidgets('includeExif writes metadata into re-encoded JPEGs', (
+    tester,
+  ) async {
+    final caps = await MediaPicker.instance.capabilities;
+    if (!caps.supportsExifWrite || !caps.supportsExif) return;
+    final jpeg = withExifMake(await makeJpeg(120, 80), 'NitroTest');
+    final reencoded = await processBytes(
+      jpeg,
+      'jpg',
+      const MediaProcessingOptions(
+        maxWidth: 60,
+        format: OutputFormat.jpeg,
+        includeExif: true,
+      ),
+    );
+    expect(reencoded.width, 60);
+    expect(reencoded.height, 40);
+    expect(reencoded.exif!.make, 'NitroTest');
+    // Read the written file back through the decoder to prove the metadata
+    // was stored in the output bytes, not just echoed in the result map.
+    final readBack = await processBytes(
+      await reencoded.readBytes(),
+      'jpg',
+      const MediaProcessingOptions(includeExif: true),
+    );
+    expect(readBack.exif!.make, 'NitroTest');
+    expect(readBack.exif!.width, 60);
+    expect(readBack.exif!.height, 40);
+  });
+
+  testWidgets('processFile processes a copy and never touches the original', (
+    tester,
+  ) async {
     final png = await makePng(200, 100);
     final dir = await Directory.systemTemp.createTemp('mmp_test_');
     addTearDown(() => dir.delete(recursive: true));
@@ -218,7 +455,7 @@ void main() {
 
     final asset = await processFile(
       source.path,
-      const ImageProcessingOptions(maxHeight: 50, format: OutputFormat.jpeg),
+      const MediaProcessingOptions(maxHeight: 50, format: OutputFormat.jpeg),
     );
     expect(asset.width, 100);
     expect(asset.height, 50);
@@ -226,6 +463,24 @@ void main() {
     expect(asset.path, isNot(source.path));
     expect(asset.path, contains('nitro_media_picker'));
     expect(await source.readAsBytes(), png);
+
+    // processUri accepts file:// URIs and bare paths on native platforms.
+    final viaUri = await processUri(
+      Uri.file(source.path).toString(),
+      const MediaProcessingOptions(maxWidth: 50),
+    );
+    expect(viaUri.width, 50);
+    expect(viaUri.height, 25);
+    await expectLater(
+      processUri('https://example.com/a.jpg'),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.unsupportedOperation,
+        ),
+      ),
+    );
   });
 
   testWidgets('processFile rejects a missing file', (tester) async {
@@ -234,15 +489,21 @@ void main() {
       fail('expected MediaPickerException');
     } on MediaPickerException catch (e) {
       expect(e.code, MediaPickerErrorCode.processingFailed);
+      expect(e.cause, isNotNull);
+      expect(e.isUnsupported, isFalse);
     }
   });
 
-  testWidgets('clearCache removes generated files and is idempotent',
-      (tester) async {
+  testWidgets('clearCache removes generated files and is idempotent', (
+    tester,
+  ) async {
     final png = await makePng(30, 30);
     final a = await processBytes(png, 'png');
     final b = await processBytes(
-        png, 'png', const ImageProcessingOptions(format: OutputFormat.jpeg));
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
     expect(File(a.path!).existsSync(), isTrue);
     expect(File(b.path!).existsSync(), isTrue);
 
@@ -253,21 +514,153 @@ void main() {
     expect(await clearCache(), 0);
   });
 
+  testWidgets('deleteAsset and saveAsset manage individual assets', (
+    tester,
+  ) async {
+    final png = await makePng(20, 20);
+    final asset = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final dir = await Directory.systemTemp.createTemp('mmp_save_');
+    addTearDown(() => dir.delete(recursive: true));
+    final saved = '${dir.path}/nested/saved.jpg';
+
+    await saveAsset(asset, path: saved);
+    expect(File(saved).existsSync(), isTrue);
+    expect(await File(saved).length(), asset.fileSize);
+    expect(File(asset.path!).existsSync(), isTrue);
+    await expectLater(
+      saveAsset(asset),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.invalidOptions,
+        ),
+      ),
+    );
+
+    await deleteAsset(asset);
+    expect(File(asset.path!).existsSync(), isFalse);
+    await deleteAsset(asset); // idempotent
+    // The saved copy is independent of the cache asset.
+    expect(File(saved).existsSync(), isTrue);
+  });
+
+  testWidgets(
+    'generateThumbnail downscales images and cleans up its temp file',
+    (tester) async {
+      final png = await makePng(200, 100);
+      await processBytes(png, 'png');
+      expect(await clearCache(), greaterThanOrEqualTo(1));
+      final source2 = await processBytes(png, 'png');
+
+      final bytes = await generateThumbnail(source2, maxDimension: 64);
+      expect(bytes.sublist(0, 2), [0xFF, 0xD8]); // JPEG SOI
+      final size = await decodeSize(bytes);
+      expect(size.width, 64);
+      expect(size.height, 32);
+      // The intermediate thumbnail file was deleted: only source2 is left.
+      expect(await clearCache(), 1);
+      expect(File(source2.path!).existsSync(), isFalse);
+    },
+  );
+
+  testWidgets('video processing, trimming and thumbnails follow capabilities', (
+    tester,
+  ) async {
+    final caps = await MediaPicker.instance.capabilities;
+    final videoBytes = await videoFixture();
+    final dir = await Directory.systemTemp.createTemp('mmp_video_');
+    addTearDown(() => dir.delete(recursive: true));
+    final source = File('${dir.path}/clip.mp4');
+    await source.writeAsBytes(videoBytes);
+
+    final full = await processFile(source.path);
+    expect(full.kind, MediaKind.video);
+    expect(full.mimeType, 'video/mp4');
+    expect(full.width, 160);
+    expect(full.height, 120);
+    expect(full.durationMs, greaterThan(1800));
+    expect(full.fileSize, greaterThan(0));
+
+    final limit = const MediaProcessingOptions(
+      maxVideoDuration: Duration(milliseconds: 1200),
+    );
+    if (caps.supportsVideoTrimming) {
+      final trimmed = await processFile(source.path, limit);
+      expect(trimmed.kind, MediaKind.video);
+      expect(trimmed.durationMs, greaterThan(0));
+      expect(trimmed.durationMs, lessThan(full.durationMs));
+      expect(trimmed.width, 160);
+      expect(trimmed.height, 120);
+      expect(File(trimmed.path!).lengthSync(), trimmed.fileSize);
+    } else {
+      await expectLater(
+        processFile(source.path, limit),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+    }
+
+    if (caps.supportsVideoThumbnails) {
+      final thumb = await generateThumbnail(
+        full,
+        maxDimension: 64,
+        at: const Duration(milliseconds: 500),
+      );
+      expect(thumb.sublist(0, 2), [0xFF, 0xD8]); // JPEG SOI
+      final size = await decodeSize(thumb);
+      expect(size.width, 64);
+      expect(size.height, 48);
+    } else {
+      await expectLater(
+        generateThumbnail(full),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+    }
+  });
+
   testWidgets('pending result is null without a pending pick', (tester) async {
     final sw = Stopwatch()..start();
-    expect(await getPendingResult(timeout: const Duration(seconds: 30)), isNull);
+    expect(
+      await getPendingResult(timeout: const Duration(seconds: 30)),
+      isNull,
+    );
     expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
 
     final fake = _RecordingPlatform();
     final picker = MediaPicker(platform: fake);
-    final result = await picker.capture(const CaptureMediaOptions(
-      kind: MediaKind.video,
-      maxDuration: Duration(seconds: 8),
-      processing: ImageProcessingOptions(maxWidth: 640),
-    ));
+    final result = await picker.capture(
+      const CaptureMediaOptions(
+        kind: MediaKind.video,
+        maxDuration: Duration(seconds: 8),
+        processing: MediaProcessingOptions(
+          maxWidth: 640,
+          maxVideoDuration: Duration(seconds: 6),
+        ),
+      ),
+    );
     expect(result.single!.fileName, 'fake.jpg');
     expect(fake.lastCapture!.maxDuration, const Duration(seconds: 8));
     expect(fake.lastCapture!.processing.maxWidth, 640);
+    expect(
+      fake.lastCapture!.processing.maxVideoDuration,
+      const Duration(seconds: 6),
+    );
   });
 }
 
@@ -284,8 +677,12 @@ class _RecordingPlatform implements MediaPickerPlatform {
         supportsMultiSelect: false,
         supportsOrderedSelection: false,
         supportsHeicOutput: false,
+        supportsWebpOutput: false,
+        supportsVideoThumbnails: false,
+        supportsVideoTrimming: true,
         supportsPendingResult: false,
         supportsExif: false,
+        supportsExifWrite: false,
       );
 
   @override
@@ -319,12 +716,34 @@ class _RecordingPlatform implements MediaPickerPlatform {
   Future<int> clearCache() async => 0;
 
   @override
-  Future<PickedAsset> processFile(
-          String path, ImageProcessingOptions options) async =>
-      throw UnimplementedError();
+  Future<void> deleteAsset(PickedAsset asset) async {}
 
   @override
-  Future<PickedAsset> processBytes(Uint8List data, String fileExtension,
-          ImageProcessingOptions options) async =>
-      throw UnimplementedError();
+  Future<void> saveAsset(PickedAsset asset, {String? path}) async {}
+
+  @override
+  Future<PickedAsset> processFile(
+    String path,
+    MediaProcessingOptions options,
+  ) async => throw UnimplementedError();
+
+  @override
+  Future<PickedAsset> processUri(
+    String uri,
+    MediaProcessingOptions options,
+  ) async => throw UnimplementedError();
+
+  @override
+  Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    MediaProcessingOptions options,
+  ) async => throw UnimplementedError();
+
+  @override
+  Future<Uint8List> videoThumbnail(
+    PickedAsset asset, {
+    required int maxDimension,
+    required int timeMs,
+  }) async => Uint8List(0);
 }

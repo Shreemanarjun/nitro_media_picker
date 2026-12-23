@@ -9,20 +9,23 @@ import 'nitro_media_picker.native.dart';
 import 'platform.dart';
 
 /// Creates the Nitro FFI backend. Used on Android, iOS, macOS, Windows, Linux.
-MediaPickerPlatform createPlatform() => NativeMediaPickerPlatform();
+MediaPickerPlatform createPlatform() => const NativeMediaPickerPlatform();
 
 NativeMediaKind _kind(MediaKind k) =>
     k == MediaKind.video ? NativeMediaKind.video : NativeMediaKind.image;
 
 NativeOutputFormat _format(OutputFormat f) => switch (f) {
-      OutputFormat.jpeg => NativeOutputFormat.jpeg,
-      OutputFormat.png => NativeOutputFormat.png,
-      OutputFormat.heic => NativeOutputFormat.heic,
-      OutputFormat.original => NativeOutputFormat.original,
-    };
+  OutputFormat.jpeg => NativeOutputFormat.jpeg,
+  OutputFormat.png => NativeOutputFormat.png,
+  OutputFormat.heic => NativeOutputFormat.heic,
+  OutputFormat.webp => NativeOutputFormat.webp,
+  OutputFormat.original => NativeOutputFormat.original,
+};
 
 NativeCameraDevice _camera(CameraDevice c) =>
-    c == CameraDevice.front ? NativeCameraDevice.front : NativeCameraDevice.back;
+    c == CameraDevice.front
+        ? NativeCameraDevice.front
+        : NativeCameraDevice.back;
 
 NativePickerOptions _pickerOptions(PickMediaOptions o) {
   final p = o.processing;
@@ -36,21 +39,25 @@ NativePickerOptions _pickerOptions(PickMediaOptions o) {
     quality: p.quality,
     format: _format(p.format),
     includeExif: p.includeExif,
+    maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
   );
 }
 
-NativePickerOptions _processingOptions(ImageProcessingOptions p, MediaKind kind) =>
-    NativePickerOptions(
-      allowImages: kind == MediaKind.image,
-      allowVideos: kind == MediaKind.video,
-      selectionLimit: 1,
-      orderedSelection: false,
-      maxWidth: p.maxWidth ?? 0,
-      maxHeight: p.maxHeight ?? 0,
-      quality: p.quality,
-      format: _format(p.format),
-      includeExif: p.includeExif,
-    );
+NativePickerOptions _processingOptions(
+  MediaProcessingOptions p,
+  MediaKind kind,
+) => NativePickerOptions(
+  allowImages: kind == MediaKind.image,
+  allowVideos: kind == MediaKind.video,
+  selectionLimit: 1,
+  orderedSelection: false,
+  maxWidth: p.maxWidth ?? 0,
+  maxHeight: p.maxHeight ?? 0,
+  quality: p.quality,
+  format: _format(p.format),
+  includeExif: p.includeExif,
+  maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
+);
 
 NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
   final p = o.processing;
@@ -63,6 +70,7 @@ NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
     quality: p.quality,
     format: _format(p.format),
     includeExif: p.includeExif,
+    maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
   );
 }
 
@@ -79,30 +87,48 @@ MediaPickerException _mapError(Object error) {
     final name = error.name;
     final message = error.message;
     if (_exactCode.hasMatch(name)) {
-      return MediaPickerException(name, message.replaceFirst(_codePrefix, ''));
+      return MediaPickerException(
+        name,
+        message.replaceFirst(_codePrefix, ''),
+        cause: error,
+      );
     }
-    final match = _codeInMessage.firstMatch(message) ??
+    final match =
+        _codeInMessage.firstMatch(message) ??
         _codeInMessage.firstMatch('$name: $message');
     if (match != null) {
-      return MediaPickerException(match.group(1)!, match.group(2)!.trim());
+      return MediaPickerException(
+        match.group(1)!,
+        match.group(2)!.trim(),
+        cause: error,
+      );
     }
-    return MediaPickerException(MediaPickerErrorCode.unknown,
-        message.isEmpty ? error.toString() : message);
+    return MediaPickerException(
+      MediaPickerErrorCode.unknown,
+      message.isEmpty ? error.toString() : message,
+      cause: error,
+    );
   }
   final text = error.toString();
   final match = _codeInMessage.firstMatch(text);
   if (match != null) {
-    return MediaPickerException(match.group(1)!, match.group(2)!.trim());
+    return MediaPickerException(
+      match.group(1)!,
+      match.group(2)!.trim(),
+      cause: error,
+    );
   }
-  return MediaPickerException(MediaPickerErrorCode.unknown, text);
+  return MediaPickerException(MediaPickerErrorCode.unknown, text, cause: error);
 }
 
 PickedAsset _asset(PickedMedia m) {
-  Map<String, dynamic>? exif;
+  ExifMetadata? exif;
   if (m.exifJson.isNotEmpty) {
     try {
       final decoded = jsonDecode(m.exifJson);
-      if (decoded is Map) exif = decoded.cast<String, dynamic>();
+      if (decoded is Map) {
+        exif = ExifMetadata.fromMap(decoded.cast<String, dynamic>());
+      }
     } catch (_) {
       // Malformed metadata is never fatal for a pick.
     }
@@ -124,9 +150,10 @@ PickedAsset _asset(PickedMedia m) {
   );
 }
 
-PickResult _result(List<PickedMedia> media) => media.isEmpty
-    ? const PickResult.canceled()
-    : PickResult.picked(media.map(_asset).toList(growable: false));
+PickResult _result(List<PickedMedia> media) =>
+    media.isEmpty
+        ? const PickResult.canceled()
+        : PickResult.picked(media.map(_asset).toList(growable: false));
 
 Future<T> _guard<T>(Future<T> Function() run) async {
   try {
@@ -136,37 +163,60 @@ Future<T> _guard<T>(Future<T> Function() run) async {
   }
 }
 
+String _pathFromUri(String uri) {
+  final parsed = Uri.tryParse(uri);
+  if (parsed == null) {
+    throw MediaPickerException(
+      MediaPickerErrorCode.unsupportedOperation,
+      'Invalid URI: $uri',
+    );
+  }
+  if (parsed.scheme == 'file') return parsed.toFilePath();
+  if (parsed.scheme.isEmpty) return uri;
+  throw MediaPickerException(
+    MediaPickerErrorCode.unsupportedOperation,
+    'Unsupported URI scheme "${parsed.scheme}" on native platforms; '
+    'pass a file path or file:// URI',
+  );
+}
+
 class NativeMediaPickerPlatform implements MediaPickerPlatform {
   const NativeMediaPickerPlatform();
 
   @override
   Future<MediaPickerCapabilities> capabilities() => _guard(() async {
-        final c = await NitroMediaPicker.instance.capabilities();
-        return MediaPickerCapabilities(
-          platform: Platform.operatingSystem,
-          canPick: c.canPick,
-          canCapture: c.canCapture,
-          supportsVideo: c.supportsVideo,
-          supportsMultiSelect: c.supportsMultiSelect,
-          supportsOrderedSelection: c.supportsOrderedSelection,
-          supportsHeicOutput: c.supportsHeicOutput,
-          supportsPendingResult: c.supportsPendingResult,
-          supportsExif: c.supportsExif,
-        );
-      });
+    final c = await NitroMediaPicker.instance.capabilities();
+    return MediaPickerCapabilities(
+      platform: Platform.operatingSystem,
+      canPick: c.canPick,
+      canCapture: c.canCapture,
+      supportsVideo: c.supportsVideo,
+      supportsMultiSelect: c.supportsMultiSelect,
+      supportsOrderedSelection: c.supportsOrderedSelection,
+      supportsHeicOutput: c.supportsHeicOutput,
+      supportsWebpOutput: c.supportsWebpOutput,
+      supportsVideoThumbnails: c.supportsVideoThumbnails,
+      supportsVideoTrimming: c.supportsVideoTrimming,
+      supportsPendingResult: c.supportsPendingResult,
+      supportsExif: c.supportsExif,
+      supportsExifWrite: c.supportsExifWrite,
+    );
+  });
 
   @override
   Future<PickResult> pickMedia(PickMediaOptions options) => _guard(() async {
-        final result =
-            await NitroMediaPicker.instance.pickMedia(_pickerOptions(options));
-        return _result(result);
-      });
+    final result = await NitroMediaPicker.instance.pickMedia(
+      _pickerOptions(options),
+    );
+    return _result(result);
+  });
 
   @override
   Future<PickResult> captureMedia(CaptureMediaOptions options) =>
       _guard(() async {
-        final result = await NitroMediaPicker.instance
-            .captureMedia(_captureOptions(options));
+        final result = await NitroMediaPicker.instance.captureMedia(
+          _captureOptions(options),
+        );
         return _result(result);
       });
 
@@ -181,40 +231,116 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
 
   @override
   Future<PickResult?> takePendingResult(Duration timeout) => _guard(() async {
-        final media = await NitroMediaPicker.instance
-            .getPendingResult(timeout.inMilliseconds);
-        if (media.isNotEmpty) return _result(media);
-        // Nothing came back. If the request is still persisted the picker is
-        // open (timeout expired); otherwise the user canceled it.
-        return hasPendingPick ? null : const PickResult.canceled();
-      });
+    final media = await NitroMediaPicker.instance.getPendingResult(
+      timeout.inMilliseconds,
+    );
+    if (media.isNotEmpty) return _result(media);
+    // Nothing came back. If the request is still persisted the picker is
+    // open (timeout expired); otherwise the user canceled it.
+    return hasPendingPick ? null : const PickResult.canceled();
+  });
 
   @override
   Future<int> clearCache() =>
       _guard(() => NitroMediaPicker.instance.clearCache());
 
   @override
-  Future<PickedAsset> processFile(String path, ImageProcessingOptions options) =>
-      _guard(() async {
-        final asset = await NitroMediaPicker.instance.processFile(
-          path,
-          _processingOptions(options, MediaKind.image),
-        );
-        return _asset(asset);
-      });
+  Future<void> deleteAsset(PickedAsset asset) async {
+    final path = asset.path;
+    if (path == null) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      // Already gone or not deletable; deletion is best effort.
+    }
+  }
+
+  @override
+  Future<void> saveAsset(PickedAsset asset, {String? path}) async {
+    if (path == null || path.isEmpty) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'path is required to save an asset on native platforms',
+      );
+    }
+    final source = asset.path;
+    if (source == null) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.unsupportedOperation,
+        'This asset has no local file path',
+      );
+    }
+    final src = File(source);
+    if (!await src.exists()) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.processingFailed,
+        'The asset file no longer exists',
+      );
+    }
+    final dest = File(path);
+    if (src.absolute.path == dest.absolute.path) return;
+    await dest.parent.create(recursive: true);
+    await src.copy(path);
+  }
+
+  @override
+  Future<PickedAsset> processFile(
+    String path,
+    MediaProcessingOptions options,
+  ) => _guard(() async {
+    final asset = await NitroMediaPicker.instance.processFile(
+      path,
+      _processingOptions(options, MediaKind.image),
+    );
+    return _asset(asset);
+  });
+
+  @override
+  Future<PickedAsset> processUri(String uri, MediaProcessingOptions options) =>
+      processFile(_pathFromUri(uri), options);
 
   @override
   Future<PickedAsset> processBytes(
     Uint8List data,
     String fileExtension,
-    ImageProcessingOptions options,
-  ) =>
-      _guard(() async {
-        final asset = await NitroMediaPicker.instance.processEncodedImage(
-          data,
-          fileExtension,
-          _processingOptions(options, MediaKind.image),
-        );
-        return _asset(asset);
-      });
+    MediaProcessingOptions options,
+  ) => _guard(() async {
+    final asset = await NitroMediaPicker.instance.processEncodedImage(
+      data,
+      fileExtension,
+      _processingOptions(options, MediaKind.image),
+    );
+    return _asset(asset);
+  });
+
+  @override
+  Future<Uint8List> videoThumbnail(
+    PickedAsset asset, {
+    required int maxDimension,
+    required int timeMs,
+  }) => _guard(() async {
+    final path = asset.path;
+    if (path == null) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.unsupportedOperation,
+        'This video asset has no local file path',
+      );
+    }
+    final thumb = await NitroMediaPicker.instance.videoThumbnail(
+      path,
+      timeMs,
+      maxDimension,
+    );
+    final file = File(thumb.path);
+    try {
+      return await file.readAsBytes();
+    } finally {
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {
+        // Thumbnail cleanup is best effort.
+      }
+    }
+  });
 }

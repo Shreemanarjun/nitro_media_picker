@@ -4,6 +4,7 @@
 /// to `backend_native.dart` so the API can evolve without breaking callers.
 library;
 
+import 'dart:async';
 import 'dart:typed_data';
 
 /// The kinds of media the picker offers.
@@ -25,7 +26,12 @@ enum OutputFormat {
   /// HEIC. Only available where [MediaPickerCapabilities.supportsHeicOutput]
   /// is true (Apple platforms); elsewhere it fails with
   /// [MediaPickerErrorCode.unsupportedFormat] instead of silently writing JPEG.
-  heic;
+  heic,
+
+  /// WebP. Only available where [MediaPickerCapabilities.supportsWebpOutput]
+  /// is true (Android and Web); elsewhere it fails with
+  /// [MediaPickerErrorCode.unsupportedFormat].
+  webp;
 
   static OutputFormat parse(String value) {
     for (final f in OutputFormat.values) {
@@ -47,11 +53,10 @@ enum CameraDevice {
 /// Reads the bytes of a picked asset. Supplied by the active backend.
 typedef AssetBytesReader = Future<Uint8List> Function();
 
-/// Image decoding/encoding options shared by picking, capturing and
-/// post-processing.
+/// Decoding/encoding options shared by picking, capturing and post-processing.
 ///
 /// `null` means "no limit" — there are no magic zero values.
-class ImageProcessingOptions {
+class MediaProcessingOptions {
   /// Scale images down so the longest side fits this width, in pixels.
   final int? maxWidth;
 
@@ -64,61 +69,83 @@ class ImageProcessingOptions {
   /// Output format for images.
   final OutputFormat format;
 
-  /// Include EXIF/GPS/TIFF metadata in [PickedAsset.exif].
+  /// Include EXIF/GPS/TIFF metadata in [PickedAsset.exif] (and in the written
+  /// image where the platform supports writing it, e.g. Apple and Android).
   final bool includeExif;
 
-  const ImageProcessingOptions({
+  /// Trim picked/captured videos to at most this duration.
+  ///
+  /// Enforced after capture/pick where
+  /// [MediaPickerCapabilities.supportsVideoTrimming] is true (Apple platforms
+  /// and Android); elsewhere setting it throws
+  /// [MediaPickerErrorCode.unsupportedOperation].
+  final Duration? maxVideoDuration;
+
+  const MediaProcessingOptions({
     this.maxWidth,
     this.maxHeight,
     this.quality = 0.85,
     this.format = OutputFormat.original,
     this.includeExif = false,
+    this.maxVideoDuration,
   });
 
   /// Byte-for-byte pass-through: no resize, no re-encode, no metadata read.
-  static const ImageProcessingOptions none = ImageProcessingOptions();
+  static const MediaProcessingOptions none = MediaProcessingOptions();
 
-  /// Whether any resizing was requested.
+  /// Whether any image resizing was requested.
   bool get resizes => maxWidth != null || maxHeight != null;
 
-  /// Whether the pipeline can copy the source bytes without decoding.
+  /// Whether the pipeline can copy an image's source bytes without decoding.
   bool get isPassthrough => format == OutputFormat.original && !resizes;
 
-  ImageProcessingOptions copyWith({
+  MediaProcessingOptions copyWith({
     Object? maxWidth = _unset,
     Object? maxHeight = _unset,
     double? quality,
     OutputFormat? format,
     bool? includeExif,
-  }) =>
-      ImageProcessingOptions(
-        maxWidth:
-            identical(maxWidth, _unset) ? this.maxWidth : maxWidth as int?,
-        maxHeight:
-            identical(maxHeight, _unset) ? this.maxHeight : maxHeight as int?,
-        quality: quality ?? this.quality,
-        format: format ?? this.format,
-        includeExif: includeExif ?? this.includeExif,
-      );
+    Object? maxVideoDuration = _unset,
+  }) => MediaProcessingOptions(
+    maxWidth: identical(maxWidth, _unset) ? this.maxWidth : maxWidth as int?,
+    maxHeight:
+        identical(maxHeight, _unset) ? this.maxHeight : maxHeight as int?,
+    quality: quality ?? this.quality,
+    format: format ?? this.format,
+    includeExif: includeExif ?? this.includeExif,
+    maxVideoDuration:
+        identical(maxVideoDuration, _unset)
+            ? this.maxVideoDuration
+            : maxVideoDuration as Duration?,
+  );
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is ImageProcessingOptions &&
+      other is MediaProcessingOptions &&
           other.maxWidth == maxWidth &&
           other.maxHeight == maxHeight &&
           other.quality == quality &&
           other.format == format &&
-          other.includeExif == includeExif;
+          other.includeExif == includeExif &&
+          other.maxVideoDuration == maxVideoDuration;
 
   @override
-  int get hashCode =>
-      Object.hash(maxWidth, maxHeight, quality, format, includeExif);
+  int get hashCode => Object.hash(
+    maxWidth,
+    maxHeight,
+    quality,
+    format,
+    includeExif,
+    maxVideoDuration,
+  );
 
   @override
-  String toString() => 'ImageProcessingOptions('
+  String toString() =>
+      'MediaProcessingOptions('
       'maxWidth: $maxWidth, maxHeight: $maxHeight, quality: $quality, '
-      'format: ${format.name}, includeExif: $includeExif)';
+      'format: ${format.name}, includeExif: $includeExif, '
+      'maxVideoDuration: $maxVideoDuration)';
 }
 
 const Object _unset = Object();
@@ -132,19 +159,54 @@ class PickMediaOptions {
   /// single item and never opens a multi-select UI.
   final int? selectionLimit;
 
-  /// Return items in the order the user selected them. Best effort: check
-  /// [MediaPickerCapabilities.supportsOrderedSelection] first.
+  /// Return items in the order the user selected them where
+  /// [MediaPickerCapabilities.supportsOrderedSelection] is true.
   final bool orderedSelection;
 
-  /// Resize/encode/metadata options applied to every picked image.
-  final ImageProcessingOptions processing;
+  /// Resize/encode/metadata options applied to every picked image/video.
+  final MediaProcessingOptions processing;
 
   const PickMediaOptions({
     this.mediaKinds = const [MediaKind.image],
     this.selectionLimit = 1,
     this.orderedSelection = false,
-    this.processing = ImageProcessingOptions.none,
+    this.processing = MediaProcessingOptions.none,
   });
+
+  /// Photos only.
+  factory PickMediaOptions.photo({
+    int? selectionLimit = 1,
+    bool orderedSelection = false,
+    MediaProcessingOptions processing = MediaProcessingOptions.none,
+  }) => PickMediaOptions(
+    selectionLimit: selectionLimit,
+    orderedSelection: orderedSelection,
+    processing: processing,
+  );
+
+  /// Videos only.
+  factory PickMediaOptions.video({
+    int? selectionLimit = 1,
+    bool orderedSelection = false,
+    MediaProcessingOptions processing = MediaProcessingOptions.none,
+  }) => PickMediaOptions(
+    mediaKinds: const [MediaKind.video],
+    selectionLimit: selectionLimit,
+    orderedSelection: orderedSelection,
+    processing: processing,
+  );
+
+  /// Photos and videos together.
+  factory PickMediaOptions.mixed({
+    int? selectionLimit = 1,
+    bool orderedSelection = false,
+    MediaProcessingOptions processing = MediaProcessingOptions.none,
+  }) => PickMediaOptions(
+    mediaKinds: const [MediaKind.image, MediaKind.video],
+    selectionLimit: selectionLimit,
+    orderedSelection: orderedSelection,
+    processing: processing,
+  );
 
   bool get allowsImages => mediaKinds.contains(MediaKind.image);
   bool get allowsVideos => mediaKinds.contains(MediaKind.video);
@@ -153,16 +215,16 @@ class PickMediaOptions {
     List<MediaKind>? mediaKinds,
     Object? selectionLimit = _unset,
     bool? orderedSelection,
-    ImageProcessingOptions? processing,
-  }) =>
-      PickMediaOptions(
-        mediaKinds: mediaKinds ?? this.mediaKinds,
-        selectionLimit: identical(selectionLimit, _unset)
+    MediaProcessingOptions? processing,
+  }) => PickMediaOptions(
+    mediaKinds: mediaKinds ?? this.mediaKinds,
+    selectionLimit:
+        identical(selectionLimit, _unset)
             ? this.selectionLimit
             : selectionLimit as int?,
-        orderedSelection: orderedSelection ?? this.orderedSelection,
-        processing: processing ?? this.processing,
-      );
+    orderedSelection: orderedSelection ?? this.orderedSelection,
+    processing: processing ?? this.processing,
+  );
 
   @override
   bool operator ==(Object other) =>
@@ -175,14 +237,15 @@ class PickMediaOptions {
 
   @override
   int get hashCode => Object.hash(
-        Object.hashAll(mediaKinds),
-        selectionLimit,
-        orderedSelection,
-        processing,
-      );
+    Object.hashAll(mediaKinds),
+    selectionLimit,
+    orderedSelection,
+    processing,
+  );
 
   @override
-  String toString() => 'PickMediaOptions(mediaKinds: ${mediaKinds.map((k) => k.name).toList()}, '
+  String toString() =>
+      'PickMediaOptions(mediaKinds: ${mediaKinds.map((k) => k.name).toList()}, '
       'selectionLimit: $selectionLimit, orderedSelection: $orderedSelection, '
       'processing: $processing)';
 }
@@ -195,33 +258,53 @@ class CaptureMediaOptions {
   /// Camera to start with.
   final CameraDevice camera;
 
-  /// Longest video, or `null` for no limit. Camera apps may clamp this.
+  /// Longest video the camera UI offers, or `null` for no limit. This is a
+  /// camera-app hint; for a strictly enforced limit use
+  /// [MediaProcessingOptions.maxVideoDuration].
   final Duration? maxDuration;
 
-  /// Resize/encode/metadata options applied to the captured image.
-  final ImageProcessingOptions processing;
+  /// Resize/encode/metadata options applied to the captured image/video.
+  final MediaProcessingOptions processing;
 
   const CaptureMediaOptions({
     this.kind = MediaKind.image,
     this.camera = CameraDevice.back,
     this.maxDuration,
-    this.processing = ImageProcessingOptions.none,
+    this.processing = MediaProcessingOptions.none,
   });
+
+  /// Capture one photo.
+  factory CaptureMediaOptions.photo({
+    CameraDevice camera = CameraDevice.back,
+    MediaProcessingOptions processing = MediaProcessingOptions.none,
+  }) => CaptureMediaOptions(camera: camera, processing: processing);
+
+  /// Record one video.
+  factory CaptureMediaOptions.video({
+    CameraDevice camera = CameraDevice.back,
+    Duration? maxDuration,
+    MediaProcessingOptions processing = MediaProcessingOptions.none,
+  }) => CaptureMediaOptions(
+    kind: MediaKind.video,
+    camera: camera,
+    maxDuration: maxDuration,
+    processing: processing,
+  );
 
   CaptureMediaOptions copyWith({
     MediaKind? kind,
     CameraDevice? camera,
     Object? maxDuration = _unset,
-    ImageProcessingOptions? processing,
-  }) =>
-      CaptureMediaOptions(
-        kind: kind ?? this.kind,
-        camera: camera ?? this.camera,
-        maxDuration: identical(maxDuration, _unset)
+    MediaProcessingOptions? processing,
+  }) => CaptureMediaOptions(
+    kind: kind ?? this.kind,
+    camera: camera ?? this.camera,
+    maxDuration:
+        identical(maxDuration, _unset)
             ? this.maxDuration
             : maxDuration as Duration?,
-        processing: processing ?? this.processing,
-      );
+    processing: processing ?? this.processing,
+  );
 
   @override
   bool operator ==(Object other) =>
@@ -236,7 +319,8 @@ class CaptureMediaOptions {
   int get hashCode => Object.hash(kind, camera, maxDuration, processing);
 
   @override
-  String toString() => 'CaptureMediaOptions(kind: ${kind.name}, '
+  String toString() =>
+      'CaptureMediaOptions(kind: ${kind.name}, '
       'camera: ${camera.name}, maxDuration: $maxDuration, '
       'processing: $processing)';
 }
@@ -262,17 +346,30 @@ class MediaPickerCapabilities {
   /// Multiple items can be selected in one pick.
   final bool supportsMultiSelect;
 
-  /// The user's selection order is preserved.
+  /// The user's selection order is preserved when requested.
   final bool supportsOrderedSelection;
 
   /// [OutputFormat.heic] can be written.
   final bool supportsHeicOutput;
 
+  /// [OutputFormat.webp] can be written.
+  final bool supportsWebpOutput;
+
+  /// [MediaPicker.generateThumbnail] can produce frames for video assets.
+  final bool supportsVideoThumbnails;
+
+  /// [MediaProcessingOptions.maxVideoDuration] can trim videos.
+  final bool supportsVideoTrimming;
+
   /// [MediaPicker.getPendingResult] can return anything other than `null`.
   final bool supportsPendingResult;
 
-  /// [ImageProcessingOptions.includeExif] returns real metadata.
+  /// [MediaProcessingOptions.includeExif] returns real metadata.
   final bool supportsExif;
+
+  /// [MediaProcessingOptions.includeExif] writes metadata into re-encoded
+  /// files (passthrough copies always keep the original bytes).
+  final bool supportsExifWrite;
 
   const MediaPickerCapabilities({
     required this.platform,
@@ -282,8 +379,12 @@ class MediaPickerCapabilities {
     required this.supportsMultiSelect,
     required this.supportsOrderedSelection,
     required this.supportsHeicOutput,
+    required this.supportsWebpOutput,
+    required this.supportsVideoThumbnails,
+    required this.supportsVideoTrimming,
     required this.supportsPendingResult,
     required this.supportsExif,
+    required this.supportsExifWrite,
   });
 
   /// Nothing works. Used by the test fake and by unsupported hosts.
@@ -295,8 +396,12 @@ class MediaPickerCapabilities {
     supportsMultiSelect: false,
     supportsOrderedSelection: false,
     supportsHeicOutput: false,
+    supportsWebpOutput: false,
+    supportsVideoThumbnails: false,
+    supportsVideoTrimming: false,
     supportsPendingResult: false,
     supportsExif: false,
+    supportsExifWrite: false,
   );
 
   @override
@@ -310,37 +415,333 @@ class MediaPickerCapabilities {
           other.supportsMultiSelect == supportsMultiSelect &&
           other.supportsOrderedSelection == supportsOrderedSelection &&
           other.supportsHeicOutput == supportsHeicOutput &&
+          other.supportsWebpOutput == supportsWebpOutput &&
+          other.supportsVideoThumbnails == supportsVideoThumbnails &&
+          other.supportsVideoTrimming == supportsVideoTrimming &&
           other.supportsPendingResult == supportsPendingResult &&
-          other.supportsExif == supportsExif;
+          other.supportsExif == supportsExif &&
+          other.supportsExifWrite == supportsExifWrite;
 
   @override
   int get hashCode => Object.hash(
-        platform,
-        canPick,
-        canCapture,
-        supportsVideo,
-        supportsMultiSelect,
-        supportsOrderedSelection,
-        supportsHeicOutput,
-        supportsPendingResult,
-        supportsExif,
-      );
+    platform,
+    canPick,
+    canCapture,
+    supportsVideo,
+    supportsMultiSelect,
+    supportsOrderedSelection,
+    supportsHeicOutput,
+    supportsWebpOutput,
+    supportsVideoThumbnails,
+    supportsVideoTrimming,
+    supportsPendingResult,
+    supportsExif,
+    supportsExifWrite,
+  );
 
   @override
-  String toString() => 'MediaPickerCapabilities(platform: $platform, '
+  String toString() =>
+      'MediaPickerCapabilities(platform: $platform, '
       'canPick: $canPick, canCapture: $canCapture, '
       'supportsVideo: $supportsVideo, supportsMultiSelect: $supportsMultiSelect, '
       'supportsOrderedSelection: $supportsOrderedSelection, '
       'supportsHeicOutput: $supportsHeicOutput, '
+      'supportsWebpOutput: $supportsWebpOutput, '
+      'supportsVideoThumbnails: $supportsVideoThumbnails, '
+      'supportsVideoTrimming: $supportsVideoTrimming, '
       'supportsPendingResult: $supportsPendingResult, '
-      'supportsExif: $supportsExif)';
+      'supportsExif: $supportsExif, supportsExifWrite: $supportsExifWrite)';
+}
+
+/// Typed EXIF/GPS metadata normalised across every platform.
+///
+/// Raw platform keys differ (Apple nests groups such as `Exif`/`TIFF`/`GPS`
+/// and reports `PixelWidth`, Android uses flat string attributes and
+/// `ImageWidth`, Windows uses `PixelWidth`). [ExifMetadata.fromMap] folds all
+/// of them into the same fields; [raw] keeps the original map.
+class ExifMetadata {
+  final String? make;
+  final String? model;
+  final String? dateTime;
+  final String? dateTimeOriginal;
+
+  /// Pixel width reported by the metadata (EXIF ImageWidth/PixelWidth).
+  final int? width;
+
+  /// Pixel height reported by the metadata.
+  final int? height;
+
+  /// EXIF orientation tag (1..8), unrotated.
+  final int? orientation;
+
+  /// ISO sensitivity.
+  final int? iso;
+
+  /// Lens aperture f-number.
+  final double? fNumber;
+
+  /// Exposure time in seconds.
+  final double? exposureTime;
+
+  /// Focal length in millimetres.
+  final double? focalLength;
+
+  /// GPS latitude in decimal degrees (negative = south).
+  final double? gpsLatitude;
+
+  /// GPS longitude in decimal degrees (negative = west).
+  final double? gpsLongitude;
+
+  /// GPS altitude in metres.
+  final double? gpsAltitude;
+
+  /// The platform's original metadata map.
+  final Map<String, dynamic> raw;
+
+  const ExifMetadata({
+    this.make,
+    this.model,
+    this.dateTime,
+    this.dateTimeOriginal,
+    this.width,
+    this.height,
+    this.orientation,
+    this.iso,
+    this.fNumber,
+    this.exposureTime,
+    this.focalLength,
+    this.gpsLatitude,
+    this.gpsLongitude,
+    this.gpsAltitude,
+    this.raw = const {},
+  });
+
+  /// Normalises a platform metadata map (Apple grouped/nested, Android flat
+  /// string attributes, Windows flat, Web JPEG subset).
+  factory ExifMetadata.fromMap(Map<String, dynamic> map) {
+    final flat = _flattenExif(map);
+    return ExifMetadata(
+      make: _exifString(flat, const ['Make']),
+      model: _exifString(flat, const ['Model']),
+      dateTime: _exifString(flat, const ['DateTime']),
+      dateTimeOriginal: _exifString(flat, const [
+        'DateTimeOriginal',
+        'DateTimeDigitized',
+      ]),
+      width: _exifPositiveInt(flat, const [
+        'PixelWidth',
+        'ImageWidth',
+        'ExifImageWidth',
+        'Width',
+      ]),
+      height: _exifPositiveInt(flat, const [
+        'PixelHeight',
+        'ImageHeight',
+        'ExifImageHeight',
+        'Height',
+      ]),
+      orientation: _exifInt(flat, const ['Orientation']),
+      iso: _exifInt(flat, const [
+        'ISOSpeedRatings',
+        'ISOSpeed',
+        'PhotographicSensitivity',
+      ]),
+      fNumber: _exifDouble(flat, const ['FNumber', 'ApertureValue']),
+      exposureTime: _exifDouble(flat, const [
+        'ExposureTime',
+        'ShutterSpeedValue',
+      ]),
+      focalLength: _exifDouble(flat, const ['FocalLength']),
+      gpsLatitude: _exifDouble(flat, const ['GPSLatitude']),
+      gpsLongitude: _exifDouble(flat, const ['GPSLongitude']),
+      gpsAltitude: _exifDouble(flat, const ['GPSAltitude']),
+      raw: Map<String, dynamic>.unmodifiable(map),
+    );
+  }
+
+  /// Normalised view of the known fields (without [raw]).
+  Map<String, dynamic> toMap() => {
+    if (make != null) 'Make': make,
+    if (model != null) 'Model': model,
+    if (dateTime != null) 'DateTime': dateTime,
+    if (dateTimeOriginal != null) 'DateTimeOriginal': dateTimeOriginal,
+    if (width != null) 'ImageWidth': width,
+    if (height != null) 'ImageHeight': height,
+    if (orientation != null) 'Orientation': orientation,
+    if (iso != null) 'ISOSpeedRatings': iso,
+    if (fNumber != null) 'FNumber': fNumber,
+    if (exposureTime != null) 'ExposureTime': exposureTime,
+    if (focalLength != null) 'FocalLength': focalLength,
+    if (gpsLatitude != null) 'GPSLatitude': gpsLatitude,
+    if (gpsLongitude != null) 'GPSLongitude': gpsLongitude,
+    if (gpsAltitude != null) 'GPSAltitude': gpsAltitude,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ExifMetadata &&
+          other.make == make &&
+          other.model == model &&
+          other.dateTime == dateTime &&
+          other.dateTimeOriginal == dateTimeOriginal &&
+          other.width == width &&
+          other.height == height &&
+          other.orientation == orientation &&
+          other.iso == iso &&
+          other.fNumber == fNumber &&
+          other.exposureTime == exposureTime &&
+          other.focalLength == focalLength &&
+          other.gpsLatitude == gpsLatitude &&
+          other.gpsLongitude == gpsLongitude &&
+          other.gpsAltitude == gpsAltitude;
+
+  @override
+  int get hashCode => Object.hash(
+    make,
+    model,
+    dateTime,
+    dateTimeOriginal,
+    width,
+    height,
+    orientation,
+    iso,
+    fNumber,
+    exposureTime,
+    focalLength,
+    gpsLatitude,
+    gpsLongitude,
+    gpsAltitude,
+  );
+
+  @override
+  String toString() => 'ExifMetadata(${toMap()})';
+}
+
+Map<String, dynamic> _flattenExif(Map<String, dynamic> raw) {
+  final out = <String, dynamic>{};
+  for (final entry in raw.entries) {
+    out[entry.key] = entry.value;
+  }
+  // Apple nests metadata in groups ({Exif: {...}, TIFF: {...}, GPS: {...}})
+  // and may prefix keys; flatten those groups when a top-level key is absent.
+  for (final value in raw.values) {
+    if (value is Map) {
+      for (final entry in value.entries) {
+        final key = entry.key.toString();
+        out.putIfAbsent(key, () => entry.value);
+        final colon = key.lastIndexOf(':');
+        if (colon >= 0 && colon + 1 < key.length) {
+          out.putIfAbsent(key.substring(colon + 1), () => entry.value);
+        }
+      }
+    }
+  }
+  // Some backends prefix top-level keys ("{Exif}Make" or "Exif.Make").
+  for (final entry in raw.entries) {
+    final key = entry.key;
+    final sep = key.lastIndexOf(RegExp(r'[.:}]'));
+    if (sep >= 0 && sep + 1 < key.length) {
+      out.putIfAbsent(key.substring(sep + 1), () => entry.value);
+    }
+  }
+  return out;
+}
+
+Object? _exifFirst(Map<String, dynamic> map, List<String> keys) {
+  for (final key in keys) {
+    final value = map[key];
+    if (value != null) {
+      if (value is List && value.isNotEmpty) return value.first;
+      return value;
+    }
+  }
+  return null;
+}
+
+String? _exifString(Map<String, dynamic> map, List<String> keys) {
+  final value = _exifFirst(map, keys);
+  if (value == null) return null;
+  final text = value.toString().trim();
+  return text.isEmpty ? null : text;
+}
+
+int? _exifInt(Map<String, dynamic> map, List<String> keys) {
+  final value = _exifFirst(map, keys);
+  if (value == null) return null;
+  if (value is int) return value;
+  if (value is num) return value.round();
+  final parsed = double.tryParse(value.toString().trim());
+  return parsed?.round();
+}
+
+int? _exifPositiveInt(Map<String, dynamic> map, List<String> keys) {
+  final value = _exifInt(map, keys);
+  return value != null && value > 0 ? value : null;
+}
+
+double? _exifDouble(Map<String, dynamic> map, List<String> keys) {
+  final value = _exifFirst(map, keys);
+  if (value == null) return null;
+  if (value is num) return value.toDouble();
+  return _parseRational(value.toString());
+}
+
+/// Parses `"1/125"`, `"37.7749"`, `"-122.4"` and EXIF GPS DMS strings such as
+/// `"37/1,46/1,1234/100"` into a decimal double.
+double? _parseRational(String input) {
+  var text = input.trim();
+  if (text.isEmpty) return null;
+  // Decimal strings pass straight through.
+  final direct = double.tryParse(text);
+  if (direct != null) return direct;
+  var negative = false;
+  if (text.startsWith('-')) {
+    negative = true;
+    text = text.substring(1).trim();
+  } else if (text.startsWith('+')) {
+    text = text.substring(1).trim();
+  }
+  final parts = text.split(RegExp(r'\s*,\s*'));
+  double? partValue(String part) {
+    final slash = part.indexOf('/');
+    if (slash >= 0) {
+      final num = double.tryParse(part.substring(0, slash).trim());
+      final den = double.tryParse(part.substring(slash + 1).trim());
+      if (num == null || den == null || den == 0) return null;
+      return num / den;
+    }
+    return double.tryParse(part.trim());
+  }
+
+  if (parts.length == 1) {
+    final v = partValue(parts[0]);
+    return v == null ? null : (negative ? -v : v);
+  }
+  if (parts.length == 2) {
+    final deg = partValue(parts[0]);
+    final min = partValue(parts[1]);
+    if (deg == null || min == null) return null;
+    final v = deg + min / 60.0;
+    return negative ? -v : v;
+  }
+  if (parts.length == 3) {
+    final deg = partValue(parts[0]);
+    final min = partValue(parts[1]);
+    final sec = partValue(parts[2]);
+    if (deg == null || min == null || sec == null) return null;
+    final v = deg + min / 60.0 + sec / 3600.0;
+    return negative ? -v : v;
+  }
+  return null;
 }
 
 /// One picked or captured file.
 ///
 /// Native platforms write the file to the app cache folder, so [path] is an
 /// absolute filesystem path. Web has no filesystem: [path] is `null` and [uri]
-/// is a `blob:` object URL that stays valid until [MediaPicker.clearCache].
+/// is a `blob:` object URL that stays valid until [MediaPicker.clearCache] or
+/// [MediaPicker.deleteAsset].
 class PickedAsset {
   /// Absolute file path in the app cache folder, or `null` on web.
   final String? path;
@@ -367,10 +768,8 @@ class PickedAsset {
   /// Photo library identifier when the platform exposes one.
   final String? assetId;
 
-  /// Decoded EXIF/GPS/TIFF metadata when `includeExif` was requested.
-  ///
-  /// Depth varies by platform; see [MediaPickerCapabilities.supportsExif].
-  final Map<String, dynamic>? exif;
+  /// Normalised EXIF/GPS metadata when `includeExif` was requested.
+  final ExifMetadata? exif;
 
   final AssetBytesReader? _readBytes;
 
@@ -394,6 +793,13 @@ class PickedAsset {
 
   /// Duration for videos.
   Duration get duration => Duration(milliseconds: durationMs);
+
+  /// Lower-case extension of [fileName] without the dot, or `''`.
+  String get extension {
+    final dot = fileName.lastIndexOf('.');
+    if (dot < 0 || dot == fileName.length - 1) return '';
+    return fileName.substring(dot + 1).toLowerCase();
+  }
 
   /// Reads the asset bytes. Native reads the cache file; web fetches [uri].
   Future<Uint8List> readBytes() async {
@@ -423,8 +829,18 @@ class PickedAsset {
           other.assetId == assetId;
 
   @override
-  int get hashCode => Object.hash(path, uri, kind, mimeType, width, height,
-      fileSize, fileName, durationMs, assetId);
+  int get hashCode => Object.hash(
+    path,
+    uri,
+    kind,
+    mimeType,
+    width,
+    height,
+    fileSize,
+    fileName,
+    durationMs,
+    assetId,
+  );
 
   @override
   String toString() =>
@@ -446,10 +862,7 @@ class PickResult {
 
   /// One or more assets were picked.
   PickResult.picked(List<PickedAsset> assets)
-      : this._(
-          canceled: false,
-          assets: List.unmodifiable(assets),
-        );
+    : this._(canceled: false, assets: List.unmodifiable(assets));
 
   bool get hasResult => !canceled && assets.isNotEmpty;
 
@@ -464,6 +877,7 @@ class PickResult {
 /// Stable error codes reported by [MediaPickerException.code].
 abstract final class MediaPickerErrorCode {
   static const busy = 'E_BUSY';
+  static const canceled = 'E_CANCELED';
   static const invalidOptions = 'E_INVALID_OPTIONS';
   static const noViewController = 'E_NO_VIEW_CONTROLLER';
   static const noActivity = 'E_NO_ACTIVITY';
@@ -479,6 +893,28 @@ abstract final class MediaPickerErrorCode {
   static const unknown = 'E_UNKNOWN';
 }
 
+/// Cancels a pending `pick`/`capture` wait in Dart.
+///
+/// The OS picker or camera dialog cannot be dismissed programmatically on
+/// every platform: cancelling completes the Dart future immediately with
+/// [MediaPickerErrorCode.canceled] (`E_CANCELED`) and the native session
+/// finishes in the background. A new pick started before that session closes
+/// fails with `E_BUSY`. Cancelling an already-completed token is a no-op.
+class PickCancelToken {
+  final Completer<void> _completer = Completer<void>();
+
+  /// Whether [cancel] has been called.
+  bool get isCanceled => _completer.isCompleted;
+
+  /// Completes when [cancel] is called; never completes otherwise.
+  Future<void> get whenCanceled => _completer.future;
+
+  /// Cancels the operation waiting on this token.
+  void cancel() {
+    if (!_completer.isCompleted) _completer.complete();
+  }
+}
+
 /// The single error type thrown by this package.
 class MediaPickerException implements Exception {
   /// One of [MediaPickerErrorCode].
@@ -486,7 +922,10 @@ class MediaPickerException implements Exception {
 
   final String message;
 
-  const MediaPickerException(this.code, this.message);
+  /// The original platform exception, when this was mapped from one.
+  final Object? cause;
+
+  const MediaPickerException(this.code, this.message, {this.cause});
 
   /// True when the platform simply cannot do what was asked, so retrying will
   /// not help. Check [MediaPickerCapabilities] instead of relying on this.
@@ -509,14 +948,12 @@ bool _sameKinds(List<MediaKind> a, List<MediaKind> b) {
   return true;
 }
 
-Never _invalid(String message) => throw MediaPickerException(
-      MediaPickerErrorCode.invalidOptions,
-      message,
-    );
+Never _invalid(String message) =>
+    throw MediaPickerException(MediaPickerErrorCode.invalidOptions, message);
 
 /// Validates processing options. Throws [MediaPickerException] with
 /// `E_INVALID_OPTIONS` on an out-of-range value.
-ImageProcessingOptions validateProcessingOptions(ImageProcessingOptions p) {
+MediaProcessingOptions validateProcessingOptions(MediaProcessingOptions p) {
   if (p.quality.isNaN || p.quality < 0 || p.quality > 1) {
     _invalid('quality must be between 0 and 1, got ${p.quality}');
   }
@@ -525,6 +962,12 @@ ImageProcessingOptions validateProcessingOptions(ImageProcessingOptions p) {
   }
   if (p.maxHeight != null && p.maxHeight! <= 0) {
     _invalid('maxHeight must be positive when set, got ${p.maxHeight}');
+  }
+  if (p.maxVideoDuration != null && p.maxVideoDuration! <= Duration.zero) {
+    _invalid(
+      'maxVideoDuration must be positive when set, '
+      'got ${p.maxVideoDuration}',
+    );
   }
   return p;
 }
@@ -537,8 +980,10 @@ PickMediaOptions validatePickOptions(PickMediaOptions o) {
   }
   final limit = o.selectionLimit;
   if (limit != null && limit < 1) {
-    _invalid('selectionLimit must be null (platform maximum) or at least 1, '
-        'got $limit');
+    _invalid(
+      'selectionLimit must be null (platform maximum) or at least 1, '
+      'got $limit',
+    );
   }
   validateProcessingOptions(o.processing);
   final seen = <MediaKind>{};

@@ -1,3 +1,31 @@
+## 0.2.0
+
+### Added
+
+- `ExifMetadata` typed model (`make`, `model`, `dateTime`, `dateTimeOriginal`, `width`, `height`, `orientation`, `iso`, `fNumber`, `exposureTime`, `focalLength`, GPS lat/long/altitude + `raw`). `PickedAsset.exif` is now `ExifMetadata?` and normalises Apple grouped maps, Android flat string/rational attributes, Windows flat tags and the Web JPEG reader.
+- `OutputFormat.webp` on Android and Web (`supportsWebpOutput`); blocked with `E_UNSUPPORTED_FORMAT` elsewhere.
+- `generateThumbnail(asset, maxDimension:, at:, quality:)` returning JPEG bytes; images are downscaled through the pipeline (temp cache cleaned up), videos extract a frame on Android, iOS, macOS and Web (`supportsVideoThumbnails`).
+- `MediaProcessingOptions.maxVideoDuration` and enforced `CaptureMediaOptions.maxDuration` on video: Apple uses `AVAssetExportSession` (passthrough with re-encode fallback), Android remuxes with `MediaExtractor`/`MediaMuxer` on a keyframe boundary (`supportsVideoTrimming`).
+- `processUri(uri, [options])` on every platform (native `file://`/paths, web fetch of blob/HTTP URLs).
+- `deleteAsset(asset)` and `saveAsset(asset, path:)` (native copy with parent directories; web browser download).
+- `refreshCapabilities()` and new capability flags: `supportsWebpOutput`, `supportsVideoThumbnails`, `supportsVideoTrimming`, `supportsExifWrite`.
+- iOS ordered selection is now reported (`supportsOrderedSelection` on iOS 15+, backed by `PHPickerConfiguration.selection = .ordered`).
+- Android writes EXIF back into re-encoded JPEGs when `includeExif` is true (`supportsExifWrite`).
+- Option presets: `PickMediaOptions.photo()`, `.video()`, `.mixed()`, `CaptureMediaOptions.photo()`, `.video()`.
+- `PickCancelToken` + `pickWithCancel` / `captureWithCancel` (and top-level `pickMediaWithCancel` / `captureMediaWithCancel`) reject with `E_CANCELED` while pending; the native dialog finishes in the background.
+- `MediaPickerException.cause` carries the original platform exception.
+- `package:nitro_media_picker/testing.dart` with `FakeMediaPickerPlatform` for injectable tests.
+- Web file-input cancel fallback (window focus) for browsers without the `cancel` event; web EXIF parser now returns real rational doubles instead of millisecond-rounded ints.
+- GitHub Actions CI matrix (analyze/unit, web dart2js+dart2wasm, macOS, iOS simulator, Android emulator, Linux, Windows, publish dry run).
+- Example video fixture + `test_driver/integration_test.dart` for web integration runs.
+
+### Changed
+
+- Renamed `ImageProcessingOptions` to `MediaProcessingOptions` (now covers video trimming too). Update imports/usages.
+- Linux and Windows desktop builds no longer carry a stale `src/HybridNitroMediaPicker.cpp` stub; desktop CMake requires `NITRO_IMPL_SRC_nitro_media_picker` from the platform build.
+- `PickedAsset.extension` convenience getter.
+- README/API docs rewritten for the new surface and honest per-platform capability table.
+
 ## 0.1.0
 
 First release.
@@ -12,7 +40,7 @@ First release.
   unsupported operations throw `E_UNSUPPORTED_OPERATION`, and `OutputFormat.heic`
   throws `E_UNSUPPORTED_FORMAT` where HEIC encoding is unavailable instead of
   silently writing JPEG.
-- Immutable options (`ImageProcessingOptions`, `PickMediaOptions`,
+- Immutable options (`MediaProcessingOptions`, `PickMediaOptions`,
   `CaptureMediaOptions`) with nullable "no limit" fields, `copyWith`, `==`,
   `hashCode` and `toString`.
 - `MediaPicker` facade plus top-level functions; `MediaPickerPlatform` is an

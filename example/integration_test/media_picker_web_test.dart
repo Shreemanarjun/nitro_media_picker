@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -27,8 +26,9 @@ void main() {
     return data!.buffer.asUint8List();
   }
 
-  testWidgets('web capabilities never promise HEIC, pending or ordering',
-      (tester) async {
+  testWidgets('web capabilities never promise HEIC, pending or ordering', (
+    tester,
+  ) async {
     final caps = await MediaPicker.instance.capabilities;
     expect(caps.platform, 'web');
     expect(caps.canPick, isTrue);
@@ -37,13 +37,18 @@ void main() {
     expect(caps.supportsMultiSelect, isTrue);
     expect(caps.supportsOrderedSelection, isFalse);
     expect(caps.supportsHeicOutput, isFalse);
+    expect(caps.supportsWebpOutput, isTrue);
+    expect(caps.supportsVideoThumbnails, isTrue);
+    expect(caps.supportsVideoTrimming, isFalse);
     expect(caps.supportsPendingResult, isFalse);
     expect(caps.supportsExif, isTrue);
+    expect(caps.supportsExifWrite, isFalse);
     expect(await MediaPicker.instance.capabilities, same(caps));
   });
 
-  testWidgets('web validates options before touching the browser inputs',
-      (tester) async {
+  testWidgets('web validates options before touching the browser inputs', (
+    tester,
+  ) async {
     Future<void> expectInvalid(Future<Object?> Function() run) async {
       try {
         await run();
@@ -53,27 +58,44 @@ void main() {
       }
     }
 
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(quality: -0.1))));
     await expectInvalid(
-        () => pickMedia(const PickMediaOptions(mediaKinds: [])));
+      () => pickMedia(
+        const PickMediaOptions(
+          processing: MediaProcessingOptions(quality: -0.1),
+        ),
+      ),
+    );
     await expectInvalid(
-        () => pickMedia(const PickMediaOptions(selectionLimit: 0)));
-    await expectInvalid(() => pickMedia(const PickMediaOptions(
-        processing: ImageProcessingOptions(maxWidth: 0))));
-    await expectInvalid(() => captureMedia(
-        const CaptureMediaOptions(maxDuration: Duration.zero)));
-    await expectInvalid(() => processBytes(
-        Uint8List(0), 'png', const ImageProcessingOptions(quality: 2)));
+      () => pickMedia(const PickMediaOptions(mediaKinds: [])),
+    );
+    await expectInvalid(
+      () => pickMedia(const PickMediaOptions(selectionLimit: 0)),
+    );
+    await expectInvalid(
+      () => pickMedia(
+        const PickMediaOptions(processing: MediaProcessingOptions(maxWidth: 0)),
+      ),
+    );
+    await expectInvalid(
+      () => captureMedia(const CaptureMediaOptions(maxDuration: Duration.zero)),
+    );
+    await expectInvalid(
+      () => processBytes(
+        Uint8List(0),
+        'png',
+        const MediaProcessingOptions(quality: 2),
+      ),
+    );
   });
 
-  testWidgets('web processBytes produces an in-memory blob asset',
-      (tester) async {
+  testWidgets('web processBytes produces an in-memory blob asset', (
+    tester,
+  ) async {
     final png = await makePng(200, 100);
     final asset = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
+      const MediaProcessingOptions(
         maxWidth: 100,
         quality: 0.9,
         format: OutputFormat.jpeg,
@@ -95,8 +117,9 @@ void main() {
     expect(bytes.length, asset.fileSize);
   });
 
-  testWidgets('web passthrough keeps original bytes and format',
-      (tester) async {
+  testWidgets('web passthrough keeps original bytes and format', (
+    tester,
+  ) async {
     final png = await makePng(120, 60);
     final asset = await processBytes(png, 'png');
     expect(asset.mimeType, 'image/png');
@@ -107,13 +130,14 @@ void main() {
     expect(asset.fileName, 'image.png');
   });
 
-  testWidgets('web resize keeps PNG for original format and never upscales',
-      (tester) async {
+  testWidgets('web resize keeps PNG for original format and never upscales', (
+    tester,
+  ) async {
     final png = await makePng(200, 100);
     final small = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(maxWidth: 64),
+      const MediaProcessingOptions(maxWidth: 64),
     );
     expect(small.mimeType, 'image/png');
     expect(small.width, 64);
@@ -122,8 +146,11 @@ void main() {
     final unchanged = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(
-          maxWidth: 1000, maxHeight: 1000, format: OutputFormat.jpeg),
+      const MediaProcessingOptions(
+        maxWidth: 1000,
+        maxHeight: 1000,
+        format: OutputFormat.jpeg,
+      ),
     );
     expect(unchanged.width, 200);
     expect(unchanged.height, 100);
@@ -133,54 +160,145 @@ void main() {
   testWidgets('web rejects HEIC with E_UNSUPPORTED_FORMAT', (tester) async {
     final png = await makePng(16, 16);
     for (final run in <Future<Object?> Function()>[
-      () => pickMedia(const PickMediaOptions(
-          processing: ImageProcessingOptions(format: OutputFormat.heic))),
-      () => captureMedia(const CaptureMediaOptions(
-          processing: ImageProcessingOptions(format: OutputFormat.heic))),
+      () => pickMedia(
+        const PickMediaOptions(
+          processing: MediaProcessingOptions(format: OutputFormat.heic),
+        ),
+      ),
+      () => captureMedia(
+        const CaptureMediaOptions(
+          processing: MediaProcessingOptions(format: OutputFormat.heic),
+        ),
+      ),
       () => processBytes(
-          png, 'png', const ImageProcessingOptions(format: OutputFormat.heic)),
+        png,
+        'png',
+        const MediaProcessingOptions(format: OutputFormat.heic),
+      ),
     ]) {
       await expectLater(
         run(),
-        throwsA(isA<MediaPickerException>()
-            .having((e) => e.code, 'code',
-                MediaPickerErrorCode.unsupportedFormat)
-            .having((e) => e.isUnsupported, 'isUnsupported', isTrue)),
+        throwsA(
+          isA<MediaPickerException>()
+              .having(
+                (e) => e.code,
+                'code',
+                MediaPickerErrorCode.unsupportedFormat,
+              )
+              .having((e) => e.isUnsupported, 'isUnsupported', isTrue),
+        ),
       );
     }
   });
 
-  testWidgets('web processFile is unsupported and points at processBytes',
-      (tester) async {
+  testWidgets('web processFile is unsupported and points at processBytes', (
+    tester,
+  ) async {
     await expectLater(
       processFile('/tmp/not-a-browser-path.jpg'),
-      throwsA(isA<MediaPickerException>()
-          .having((e) => e.code, 'code',
-              MediaPickerErrorCode.unsupportedOperation)
-          .having((e) => e.message, 'message', contains('processBytes'))),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.unsupportedOperation,
+            )
+            .having((e) => e.message, 'message', contains('processBytes')),
+      ),
     );
   });
 
-  testWidgets('web includeExif reports dimensions and JPEG tags survive',
-      (tester) async {
+  testWidgets('web includeExif reports dimensions and JPEG tags survive', (
+    tester,
+  ) async {
     final png = await makePng(40, 30);
     final withExif = await processBytes(
       png,
       'png',
-      const ImageProcessingOptions(includeExif: true),
+      const MediaProcessingOptions(includeExif: true),
     );
     expect(withExif.exif, isNotNull);
-    expect(withExif.exif!['ImageWidth'], 40);
-    expect(withExif.exif!['ImageHeight'], 30);
+    expect(withExif.exif!.width, 40);
+    expect(withExif.exif!.height, 30);
     expect((await processBytes(png, 'png')).exif, isNull);
   });
 
-  testWidgets('web clearCache revokes object URLs and pending is null',
-      (tester) async {
+  testWidgets('web supports WebP output and rejects video trimming', (
+    tester,
+  ) async {
+    final png = await makePng(60, 30);
+    final webp = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(maxWidth: 30, format: OutputFormat.webp),
+    );
+    expect(webp.mimeType, 'image/webp');
+    expect(webp.width, 30);
+    expect(webp.height, 15);
+    expect(webp.fileName, endsWith('.webp'));
+    final bytes = await webp.readBytes();
+    expect(bytes.sublist(0, 4), [0x52, 0x49, 0x46, 0x46]);
+    expect(bytes.sublist(8, 12), [0x57, 0x45, 0x42, 0x50]);
+
+    await expectLater(
+      processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(maxVideoDuration: Duration(seconds: 2)),
+      ),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.unsupportedOperation,
+        ),
+      ),
+    );
+  });
+
+  testWidgets('web processUri fetches a blob URL and thumbnails images', (
+    tester,
+  ) async {
+    final png = await makePng(160, 80);
+    final source = await processBytes(png, 'png');
+    final viaUri = await processUri(
+      source.uri,
+      const MediaProcessingOptions(maxWidth: 80, format: OutputFormat.jpeg),
+    );
+    expect(viaUri.mimeType, 'image/jpeg');
+    expect(viaUri.width, 80);
+    expect(viaUri.height, 40);
+
+    final thumb = await generateThumbnail(source, maxDimension: 32);
+    expect(thumb.sublist(0, 2), [0xFF, 0xD8]);
+    expect(thumb.length, lessThan(source.fileSize));
+
+    await deleteAsset(viaUri);
+    await expectLater(
+      processUri(
+        'http://127.0.0.1:1/never.png',
+        const MediaProcessingOptions(),
+      ),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.processingFailed,
+        ),
+      ),
+    );
+  });
+
+  testWidgets('web clearCache revokes object URLs and pending is null', (
+    tester,
+  ) async {
     final png = await makePng(20, 20);
     final a = await processBytes(png, 'png');
     final b = await processBytes(
-        png, 'png', const ImageProcessingOptions(format: OutputFormat.jpeg));
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
     expect(a.uri, startsWith('blob:'));
     expect(b.uri, startsWith('blob:'));
     final removed = await clearCache();

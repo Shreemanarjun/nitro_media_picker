@@ -1,7 +1,8 @@
 import 'dart:typed_data';
 
 import 'backend_native.dart'
-    if (dart.library.js_interop) 'backend_web.dart' as backend;
+    if (dart.library.js_interop) 'backend_web.dart'
+    as backend;
 import 'models.dart';
 import 'platform.dart';
 
@@ -16,7 +17,7 @@ export 'platform.dart' show MediaPickerPlatform;
 /// [MediaPickerPlatform] for tests.
 class MediaPicker {
   MediaPicker({MediaPickerPlatform? platform})
-      : _platform = platform ?? backend.createPlatform();
+    : _platform = platform ?? backend.createPlatform();
 
   /// Shared instance used by the top-level functions.
   static final MediaPicker instance = MediaPicker();
@@ -27,9 +28,16 @@ class MediaPicker {
   /// The active backend.
   MediaPickerPlatform get platform => _platform;
 
-  /// What this platform can actually do. Cached after the first call.
+  /// What this platform can actually do. Cached after the first call; use
+  /// [refreshCapabilities] to re-query.
   Future<MediaPickerCapabilities> get capabilities async =>
       _capabilities ??= await _platform.capabilities();
+
+  /// Invalidates the cached capabilities and queries the backend again.
+  Future<MediaPickerCapabilities> refreshCapabilities() {
+    _capabilities = null;
+    return capabilities;
+  }
 
   /// Swaps the backend. Pass `null` to restore the real platform backend.
   /// Intended for tests.
@@ -43,12 +51,27 @@ class MediaPicker {
   /// Resolves with [PickResult.canceled] when the user closes it without
   /// picking. Throws [MediaPickerException] on failure, for example `E_BUSY`
   /// while another picker from this package is already open, or
-  /// `E_UNSUPPORTED_FORMAT` when [OutputFormat.heic] is requested on a
-  /// platform whose [MediaPickerCapabilities.supportsHeicOutput] is false.
+  /// `E_UNSUPPORTED_FORMAT` when a format the platform cannot write is
+  /// requested (see [MediaPickerCapabilities]).
   Future<PickResult> pick([
     PickMediaOptions options = const PickMediaOptions(),
-  ]) async {
+  ]) => _pick(options, null);
+
+  /// Like [pick], but [cancelToken] can cancel the Dart-side wait.
+  ///
+  /// The OS picker dialog stays open until dismissed (see [PickCancelToken]);
+  /// cancellation throws `E_CANCELED`.
+  Future<PickResult> pickWithCancel(
+    PickMediaOptions options,
+    PickCancelToken cancelToken,
+  ) => _pick(options, cancelToken);
+
+  Future<PickResult> _pick(
+    PickMediaOptions options,
+    PickCancelToken? cancelToken,
+  ) async {
     final validated = validatePickOptions(options);
+    _throwIfCanceled(cancelToken);
     final caps = await capabilities;
     if (!caps.canPick) {
       throw MediaPickerException(
@@ -56,15 +79,10 @@ class MediaPicker {
         'Picking media is not supported on ${caps.platform}',
       );
     }
-    if (validated.processing.format == OutputFormat.heic &&
-        !caps.supportsHeicOutput) {
-      throw MediaPickerException(
-        MediaPickerErrorCode.unsupportedFormat,
-        'HEIC output is not supported on ${caps.platform}; '
-        'use OutputFormat.jpeg, png or original',
-      );
-    }
-    return _platform.pickMedia(validated);
+    _requireFormat(caps, validated.processing.format);
+    _requireVideoTrimming(caps, validated.processing);
+    _throwIfCanceled(cancelToken);
+    return _withCancel(_platform.pickMedia(validated), cancelToken);
   }
 
   /// Opens the camera UI (or camera app on Android) for one photo or video.
@@ -75,8 +93,23 @@ class MediaPicker {
   /// [MediaPickerCapabilities.canCapture] is false.
   Future<PickResult> capture([
     CaptureMediaOptions options = const CaptureMediaOptions(),
-  ]) async {
+  ]) => _capture(options, null);
+
+  /// Like [capture], but [cancelToken] can cancel the Dart-side wait.
+  ///
+  /// The camera UI stays open until dismissed (see [PickCancelToken]);
+  /// cancellation throws `E_CANCELED`.
+  Future<PickResult> captureWithCancel(
+    CaptureMediaOptions options,
+    PickCancelToken cancelToken,
+  ) => _capture(options, cancelToken);
+
+  Future<PickResult> _capture(
+    CaptureMediaOptions options,
+    PickCancelToken? cancelToken,
+  ) async {
     final validated = validateCaptureOptions(options);
+    _throwIfCanceled(cancelToken);
     final caps = await capabilities;
     if (!caps.canCapture) {
       throw MediaPickerException(
@@ -90,15 +123,25 @@ class MediaPicker {
         'Video capture is not supported on ${caps.platform}',
       );
     }
-    if (validated.processing.format == OutputFormat.heic &&
-        !caps.supportsHeicOutput) {
-      throw MediaPickerException(
-        MediaPickerErrorCode.unsupportedFormat,
-        'HEIC output is not supported on ${caps.platform}; '
-        'use OutputFormat.jpeg, png or original',
+    // A video capture's `maxDuration` is both the camera-app hint and the
+    // enforced output limit: promote it into processing.maxVideoDuration so
+    // platforms that support trimming cut videos whose camera app ignored
+    // the hint, and platforms without trimming reject it instead of silently
+    // returning an over-long clip.
+    var effective = validated;
+    if (validated.kind == MediaKind.video &&
+        validated.maxDuration != null &&
+        validated.processing.maxVideoDuration == null) {
+      effective = validated.copyWith(
+        processing: validated.processing.copyWith(
+          maxVideoDuration: validated.maxDuration,
+        ),
       );
     }
-    return _platform.captureMedia(validated);
+    _requireFormat(caps, effective.processing.format);
+    _requireVideoTrimming(caps, effective.processing);
+    _throwIfCanceled(cancelToken);
+    return _withCancel(_platform.captureMedia(effective), cancelToken);
   }
 
   /// A pick/capture that survived the Android app process being killed while
@@ -127,18 +170,48 @@ class MediaPicker {
   /// web object URLs stop resolving.
   Future<int> clearCache() => _platform.clearCache();
 
+  /// Deletes one asset written by this package. Deleting twice is a no-op.
+  Future<void> deleteAsset(PickedAsset asset) => _platform.deleteAsset(asset);
+
+  /// Saves a copy of [asset].
+  ///
+  /// Native platforms copy the cache file to [path] (required; parent
+  /// directories are created). On web [path] is ignored and the browser
+  /// downloads the asset under [PickedAsset.fileName]. The original cached
+  /// asset is untouched.
+  Future<void> saveAsset(PickedAsset asset, {String? path}) =>
+      _platform.saveAsset(asset, path: path);
+
   /// Runs a copy of the image file at [path] through the same processing
   /// pipeline as a picked image. The original file is never modified.
   ///
   /// Native only: web has no filesystem and throws `E_UNSUPPORTED_OPERATION`;
-  /// use [processBytes] there.
+  /// use [processBytes] or [processUri] there.
   Future<PickedAsset> processFile(
     String path, [
-    ImageProcessingOptions options = ImageProcessingOptions.none,
+    MediaProcessingOptions options = MediaProcessingOptions.none,
   ]) async {
     final validated = validateProcessingOptions(options);
-    await _requireFormat(validated.format);
+    final caps = await capabilities;
+    _requireFormat(caps, validated.format);
+    _requireVideoTrimming(caps, validated);
     return _platform.processFile(path, validated);
+  }
+
+  /// Runs the resource at [uri] through the same processing pipeline as a
+  /// picked image or video.
+  ///
+  /// Native accepts `file://` URIs and bare paths; web fetches the URL (a
+  /// `blob:` URL from a picked asset, or HTTP(S) with CORS).
+  Future<PickedAsset> processUri(
+    String uri, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) async {
+    final validated = validateProcessingOptions(options);
+    final caps = await capabilities;
+    _requireFormat(caps, validated.format);
+    _requireVideoTrimming(caps, validated);
+    return _platform.processUri(uri, validated);
   }
 
   /// Runs encoded image [data] (with [fileExtension], e.g. `jpg` or `png`)
@@ -146,23 +219,157 @@ class MediaPicker {
   Future<PickedAsset> processBytes(
     Uint8List data,
     String fileExtension, [
-    ImageProcessingOptions options = ImageProcessingOptions.none,
+    MediaProcessingOptions options = MediaProcessingOptions.none,
   ]) async {
     final validated = validateProcessingOptions(options);
-    await _requireFormat(validated.format);
+    final caps = await capabilities;
+    _requireFormat(caps, validated.format);
     return _platform.processBytes(data, fileExtension, validated);
   }
 
-  Future<void> _requireFormat(OutputFormat format) async {
-    if (format != OutputFormat.heic) return;
-    final caps = await capabilities;
-    if (!caps.supportsHeicOutput) {
+  /// Generates a JPEG thumbnail (at most [maxDimension] pixels on its longest
+  /// side) for [asset].
+  ///
+  /// Images are decoded and downscaled through [processBytes]. Videos extract
+  /// a frame at [at] on platforms where
+  /// [MediaPickerCapabilities.supportsVideoThumbnails] is true (Android, iOS,
+  /// macOS, web); elsewhere video thumbnails throw `E_UNSUPPORTED_OPERATION`.
+  /// Throws `E_UNSUPPORTED_MEDIA` when the image format cannot be decoded.
+  Future<Uint8List> generateThumbnail(
+    PickedAsset asset, {
+    int maxDimension = 256,
+    Duration at = Duration.zero,
+    double quality = 0.8,
+  }) async {
+    if (maxDimension < 1) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'maxDimension must be at least 1',
+      );
+    }
+    if (quality.isNaN || quality < 0 || quality > 1) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'quality must be between 0 and 1',
+      );
+    }
+    if (at < Duration.zero) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'at must not be negative',
+      );
+    }
+    if (asset.kind == MediaKind.video) {
+      final caps = await capabilities;
+      if (!caps.supportsVideoThumbnails) {
+        throw MediaPickerException(
+          MediaPickerErrorCode.unsupportedOperation,
+          'Video thumbnails are not supported on ${caps.platform}',
+        );
+      }
+      return _platform.videoThumbnail(
+        asset,
+        maxDimension: maxDimension,
+        timeMs: at.inMilliseconds,
+      );
+    }
+    final extension =
+        asset.extension.isNotEmpty
+            ? asset.extension
+            : _extensionForMime(asset.mimeType);
+    final bytes = await asset.readBytes();
+    final thumb = await processBytes(
+      bytes,
+      extension,
+      MediaProcessingOptions(
+        maxWidth: maxDimension,
+        maxHeight: maxDimension,
+        quality: quality,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    try {
+      return await thumb.readBytes();
+    } finally {
+      await deleteAsset(thumb);
+    }
+  }
+
+  void _throwIfCanceled(PickCancelToken? token) {
+    if (token != null && token.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The pick was canceled before it started',
+      );
+    }
+  }
+
+  Future<PickResult> _withCancel(
+    Future<PickResult> operation,
+    PickCancelToken? token,
+  ) {
+    if (token == null) return operation;
+    final canceled = token.whenCanceled.then<PickResult>((_) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The pick was canceled',
+      );
+    });
+    return Future.any<PickResult>([operation, canceled]);
+  }
+
+  void _requireFormat(MediaPickerCapabilities caps, OutputFormat format) {
+    if (format == OutputFormat.heic && !caps.supportsHeicOutput) {
       throw MediaPickerException(
         MediaPickerErrorCode.unsupportedFormat,
         'HEIC output is not supported on ${caps.platform}; '
         'use OutputFormat.jpeg, png or original',
       );
     }
+    if (format == OutputFormat.webp && !caps.supportsWebpOutput) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.unsupportedFormat,
+        'WebP output is not supported on ${caps.platform}; '
+        'use OutputFormat.jpeg, png or original',
+      );
+    }
+  }
+
+  void _requireVideoTrimming(
+    MediaPickerCapabilities caps,
+    MediaProcessingOptions processing,
+  ) {
+    if (processing.maxVideoDuration != null && !caps.supportsVideoTrimming) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.unsupportedOperation,
+        'Video trimming is not supported on ${caps.platform}',
+      );
+    }
+  }
+}
+
+String _extensionForMime(String mime) {
+  switch (mime.toLowerCase()) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/heic':
+    case 'image/heif':
+      return 'heic';
+    case 'image/webp':
+      return 'webp';
+    case 'image/gif':
+      return 'gif';
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/quicktime':
+      return 'mov';
+    case 'video/webm':
+      return 'webm';
+    default:
+      return 'jpg';
   }
 }
 
@@ -174,39 +381,78 @@ void debugSetMediaPickerPlatform(MediaPickerPlatform? platform) =>
 /// Opens the system photo picker. See [MediaPicker.pick].
 Future<PickResult> pickMedia([
   PickMediaOptions options = const PickMediaOptions(),
-]) =>
-    MediaPicker.instance.pick(options);
+]) => MediaPicker.instance.pick(options);
+
+/// Opens the picker and allows cancelling the Dart-side wait. See
+/// [MediaPicker.pickWithCancel].
+Future<PickResult> pickMediaWithCancel(
+  PickMediaOptions options,
+  PickCancelToken cancelToken,
+) => MediaPicker.instance.pickWithCancel(options, cancelToken);
 
 /// Opens the camera UI for one photo or video. See [MediaPicker.capture].
 Future<PickResult> captureMedia([
   CaptureMediaOptions options = const CaptureMediaOptions(),
-]) =>
-    MediaPicker.instance.capture(options);
+]) => MediaPicker.instance.capture(options);
+
+/// Opens the camera and allows cancelling the Dart-side wait. See
+/// [MediaPicker.captureWithCancel].
+Future<PickResult> captureMediaWithCancel(
+  CaptureMediaOptions options,
+  PickCancelToken cancelToken,
+) => MediaPicker.instance.captureWithCancel(options, cancelToken);
 
 /// Android-only process-death recovery. See [MediaPicker.getPendingResult].
-Future<PickResult?> getPendingResult({
-  Duration timeout = Duration.zero,
-}) =>
+Future<PickResult?> getPendingResult({Duration timeout = Duration.zero}) =>
     MediaPicker.instance.getPendingResult(timeout: timeout);
 
 /// Deletes every cached file (or web object URL). See [MediaPicker.clearCache].
 Future<int> clearCache() => MediaPicker.instance.clearCache();
 
+/// Deletes one cached asset. See [MediaPicker.deleteAsset].
+Future<void> deleteAsset(PickedAsset asset) =>
+    MediaPicker.instance.deleteAsset(asset);
+
+/// Saves a copy of an asset. See [MediaPicker.saveAsset].
+Future<void> saveAsset(PickedAsset asset, {String? path}) =>
+    MediaPicker.instance.saveAsset(asset, path: path);
+
 /// Processes a copy of an image file. See [MediaPicker.processFile].
 Future<PickedAsset> processFile(
   String path, [
-  ImageProcessingOptions options = ImageProcessingOptions.none,
-]) =>
-    MediaPicker.instance.processFile(path, options);
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.processFile(path, options);
+
+/// Processes a resource by URI. See [MediaPicker.processUri].
+Future<PickedAsset> processUri(
+  String uri, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.processUri(uri, options);
 
 /// Processes encoded image bytes. See [MediaPicker.processBytes].
 Future<PickedAsset> processBytes(
   Uint8List data,
   String fileExtension, [
-  ImageProcessingOptions options = ImageProcessingOptions.none,
-]) =>
-    MediaPicker.instance.processBytes(data, fileExtension, options);
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.processBytes(data, fileExtension, options);
+
+/// Generates a JPEG thumbnail. See [MediaPicker.generateThumbnail].
+Future<Uint8List> generateThumbnail(
+  PickedAsset asset, {
+  int maxDimension = 256,
+  Duration at = Duration.zero,
+  double quality = 0.8,
+}) => MediaPicker.instance.generateThumbnail(
+  asset,
+  maxDimension: maxDimension,
+  at: at,
+  quality: quality,
+);
 
 /// What this platform can do. See [MediaPicker.capabilities].
 Future<MediaPickerCapabilities> get mediaPickerCapabilities =>
     MediaPicker.instance.capabilities;
+
+/// Re-queries platform capabilities. See [MediaPicker.refreshCapabilities].
+Future<MediaPickerCapabilities> refreshMediaPickerCapabilities() =>
+    MediaPicker.instance.refreshCapabilities();

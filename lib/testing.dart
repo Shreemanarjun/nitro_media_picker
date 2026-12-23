@@ -1,0 +1,195 @@
+/// Test helpers for `nitro_media_picker`.
+///
+/// Import this instead of the main barrel when you want
+/// [FakeMediaPickerPlatform] to swap in via `MediaPicker(platform: ...)` or
+/// `debugSetMediaPickerPlatform`.
+library;
+
+import 'dart:typed_data';
+
+import 'src/models.dart';
+import 'src/platform.dart';
+
+export 'src/models.dart';
+export 'src/platform.dart' show MediaPickerPlatform;
+
+/// In-memory [MediaPickerPlatform] that records every call and returns
+/// configurable results.
+///
+/// Every capability flag defaults to `false`; pass a
+/// [MediaPickerCapabilities] with the flags the test needs. Mutate the
+/// fields between calls to change behaviour.
+class FakeMediaPickerPlatform implements MediaPickerPlatform {
+  FakeMediaPickerPlatform({
+    this.capabilitiesValue = MediaPickerCapabilities.none,
+    this.pickResult = const PickResult.canceled(),
+    this.captureResult = const PickResult.canceled(),
+    this.pendingResult,
+    this.hasPendingPickValue = false,
+    this.thumbnailResult,
+    this.clearCacheResult = 0,
+    this.processedAsset,
+    this.uriError,
+  });
+
+  /// Returned by [capabilities].
+  MediaPickerCapabilities capabilitiesValue;
+
+  /// Returned by [pickMedia].
+  PickResult pickResult;
+
+  /// Returned by [captureMedia].
+  PickResult captureResult;
+
+  /// Returned by [takePendingResult].
+  PickResult? pendingResult;
+
+  /// Returned by [hasPendingPick].
+  bool hasPendingPickValue;
+
+  /// Returned by [videoThumbnail]; defaults to a 3-byte stub.
+  Uint8List? thumbnailResult;
+
+  /// Returned by [clearCache].
+  int clearCacheResult;
+
+  /// Overrides the asset returned by [processFile]/[processUri]/[processBytes].
+  PickedAsset? processedAsset;
+
+  /// When set, [processUri] throws this instead of returning an asset.
+  Object? uriError;
+
+  // ── Recorded calls ──────────────────────────────────────────────────────
+
+  int capabilitiesCalls = 0;
+  PickMediaOptions? lastPickOptions;
+  CaptureMediaOptions? lastCaptureOptions;
+  Duration? lastPendingTimeout;
+  MediaProcessingOptions? lastProcessingOptions;
+  String? lastProcessFile;
+  String? lastProcessUri;
+  Uint8List? lastProcessedBytes;
+  String? lastProcessedExtension;
+  String? lastSavedPath;
+  final List<PickedAsset> deletedAssets = [];
+  final List<PickedAsset> savedAssets = [];
+  final List<PickedAsset> thumbnailAssets = [];
+  int? lastThumbnailMaxDimension;
+  int? lastThumbnailTimeMs;
+
+  /// A ready-made image asset backed by a byte reader.
+  static PickedAsset fakeAsset({
+    String fileName = 'fake.jpg',
+    MediaKind kind = MediaKind.image,
+    String? path = '/tmp/fake.jpg',
+    String? uri,
+    String mimeType = 'image/jpeg',
+    int width = 100,
+    int height = 100,
+    int durationMs = 0,
+    Uint8List? bytes,
+  }) {
+    final data = bytes ?? Uint8List.fromList([1, 2, 3]);
+    return PickedAsset(
+      path: path,
+      uri: uri ?? (path != null ? 'file://$path' : 'blob:fake'),
+      kind: kind,
+      mimeType: mimeType,
+      width: width,
+      height: height,
+      fileSize: data.length,
+      fileName: fileName,
+      durationMs: durationMs,
+      readBytes: () async => data,
+    );
+  }
+
+  @override
+  Future<MediaPickerCapabilities> capabilities() async {
+    capabilitiesCalls += 1;
+    return capabilitiesValue;
+  }
+
+  @override
+  Future<PickResult> pickMedia(PickMediaOptions options) async {
+    lastPickOptions = options;
+    return pickResult;
+  }
+
+  @override
+  Future<PickResult> captureMedia(CaptureMediaOptions options) async {
+    lastCaptureOptions = options;
+    return captureResult;
+  }
+
+  @override
+  bool get hasPendingPick => hasPendingPickValue;
+
+  @override
+  Future<PickResult?> takePendingResult(Duration timeout) async {
+    lastPendingTimeout = timeout;
+    final result = pendingResult;
+    pendingResult = null;
+    return result;
+  }
+
+  @override
+  Future<int> clearCache() async => clearCacheResult;
+
+  @override
+  Future<void> deleteAsset(PickedAsset asset) async {
+    deletedAssets.add(asset);
+  }
+
+  @override
+  Future<void> saveAsset(PickedAsset asset, {String? path}) async {
+    savedAssets.add(asset);
+    lastSavedPath = path;
+  }
+
+  @override
+  Future<PickedAsset> processFile(
+    String path,
+    MediaProcessingOptions options,
+  ) async {
+    lastProcessFile = path;
+    lastProcessingOptions = options;
+    return processedAsset ?? fakeAsset(fileName: 'processed.jpg');
+  }
+
+  @override
+  Future<PickedAsset> processUri(
+    String uri,
+    MediaProcessingOptions options,
+  ) async {
+    lastProcessUri = uri;
+    lastProcessingOptions = options;
+    final error = uriError;
+    if (error != null) throw error;
+    return processedAsset ?? fakeAsset(fileName: 'processed-uri.jpg');
+  }
+
+  @override
+  Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    MediaProcessingOptions options,
+  ) async {
+    lastProcessedBytes = data;
+    lastProcessedExtension = fileExtension;
+    lastProcessingOptions = options;
+    return processedAsset ?? fakeAsset(fileName: 'processed.$fileExtension');
+  }
+
+  @override
+  Future<Uint8List> videoThumbnail(
+    PickedAsset asset, {
+    required int maxDimension,
+    required int timeMs,
+  }) async {
+    thumbnailAssets.add(asset);
+    lastThumbnailMaxDimension = maxDimension;
+    lastThumbnailTimeMs = timeMs;
+    return thumbnailResult ?? Uint8List.fromList([0xFF, 0xD8, 0xFF]);
+  }
+}
