@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'nitro_media_picker'
-  s.version          = '0.1.0'
+  s.version          = '1.0.0'
   s.summary          = 'High-performance native media picker for Flutter.'
   s.description      = <<-DESC
 Native system media picker and camera capture for Flutter, with optional

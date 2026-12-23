@@ -141,7 +141,7 @@ Notes:
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^0.2.0
+  nitro_media_picker: ^1.0.0
 ```
 
 ## Platform setup
@@ -456,9 +456,8 @@ logcat marker `nitro_media_picker recovered: 1 item(s) recovered.jpg`.
 
 CI (`.github/workflows/ci.yml`) runs analysis, unit tests, browser tests,
 macOS/iOS/Android integration suites, Windows and Linux builds, and a pub.dev
-dry run. Tag pushes `v*` trigger `.github/workflows/release.yml`, which checks
-the tag matches `pubspec.yaml`, runs the test suite, publishes to pub.dev
-(requires a `PUB_CREDENTIALS` repository secret) and creates a GitHub release.
+dry run. Publishing is manual: bump `pubspec.yaml` and `CHANGELOG.md`, verify
+the dry run, then run `flutter pub publish --force`.
 
 ## License
 

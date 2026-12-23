@@ -4,7 +4,7 @@ description: >-
   Linux and Web. Pick photos and videos or capture them with the camera through
   native system pickers and Nitro FFI, with optional resizing, re-encoding and
   EXIF handling.
-version: 0.2.0
+version: 1.0.0
 homepage: https://github.com/Shreemanarjun/nitro_media_picker
 repository: https://github.com/Shreemanarjun/nitro_media_picker
 issue_tracker: https://github.com/Shreemanarjun/nitro_media_picker/issues
