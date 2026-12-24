@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'dart:typed_data';
 
-import 'package:nitro_media_picker/nitro_media_picker.dart';
+import 'package:nitro_media_picker/gallery.dart';
 import 'package:nitro_media_picker/src/backend_web.dart';
 import 'package:nitro_media_picker/web.dart'
     show
@@ -888,6 +888,28 @@ void main() {
       expect(await importDroppedWebMedia(transfer), isEmpty);
     },
   );
+
+  test('Web reports the gallery layer unavailable and flags off', () async {
+    final caps = await platform.capabilities();
+    expect(caps.supportsGallery, isFalse);
+    expect(caps.supportsAlbums, isFalse);
+    expect(caps.supportsGallerySave, isFalse);
+    expect(caps.supportsGalleryDelete, isFalse);
+    expect(caps.supportsLimitedAccess, isFalse);
+    final picker = MediaPicker(platform: platform);
+    await expectLater(
+      picker.galleryPermission(),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.galleryUnavailable,
+            )
+            .having((e) => e.operation, 'operation', 'gallery'),
+      ),
+    );
+  });
 }
 
 Uint8List _animatedGif() {

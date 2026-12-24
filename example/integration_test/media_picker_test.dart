@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:nitro_media_picker/nitro_media_picker.dart';
+import 'package:nitro_media_picker/gallery.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -1104,6 +1104,139 @@ void main() {
             .having((e) => e.operation, 'operation', 'clipboard'),
       ),
     );
+  });
+
+  testWidgets('gallery layer reports capabilities and unsupported platforms', (
+    tester,
+  ) async {
+    final caps = await MediaPicker.instance.capabilities;
+    final supported = Platform.isAndroid || Platform.isIOS;
+    expect(caps.supportsGallery, supported);
+    expect(caps.supportsAlbums, supported);
+    expect(caps.supportsGallerySave, supported);
+    expect(caps.supportsGalleryDelete, supported);
+    if (supported) {
+      expect(caps.supportsLimitedAccess, isTrue);
+    } else {
+      expect(caps.supportsLimitedAccess, isFalse);
+      await expectLater(
+        galleryPermission(),
+        throwsA(
+          isA<MediaPickerException>()
+              .having(
+                (e) => e.code,
+                'code',
+                MediaPickerErrorCode.galleryUnavailable,
+              )
+              .having((e) => e.operation, 'operation', 'gallery'),
+        ),
+      );
+    }
+  });
+
+  testWidgets('gallery permission, save, albums, assets, thumbnail and file', (
+    tester,
+  ) async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    final permission = await galleryPermission(request: true);
+    expect(
+      permission == GalleryPermission.granted ||
+          permission == GalleryPermission.limited,
+      isTrue,
+      reason: 'grant photo-library permission before running the gallery test',
+    );
+    final png = await makePng(40, 20);
+    final uniqueName =
+        'nitro_gallery_${DateTime.now().millisecondsSinceEpoch}.png';
+    final savedId = await gallerySave(
+      png,
+      fileExtension: 'png',
+      fileName: uniqueName,
+      albumName: 'NitroGalleryTest',
+    );
+    expect(savedId, isNotEmpty);
+
+    final albums = await galleryAlbums();
+    expect(albums, isNotEmpty);
+    expect(albums.first.isAll, isTrue);
+    expect(albums.first.assetCount, greaterThanOrEqualTo(1));
+    expect(albums.first.coverAssetId, isNotNull);
+    final testAlbum = albums.firstWhere(
+      (album) =>
+          album.name == 'NitroGalleryTest' || (album.coverAssetId == savedId),
+      orElse: () => throw TestFailure(
+        'Expected a NitroGalleryTest album with the saved cover; got '
+        '${albums.map((a) => '${a.name}:${a.assetCount}').toList()}',
+      ),
+    );
+    expect(testAlbum.assetCount, greaterThanOrEqualTo(1));
+    expect(testAlbum.coverAssetId, isNotNull);
+
+    final page = await galleryAssets(offset: 0, limit: 60);
+    final saved = page.where((asset) => asset.id == savedId).toList();
+    expect(saved, hasLength(1));
+    expect(saved.single.kind, MediaKind.image);
+    expect(saved.single.fileName, uniqueName);
+    expect(saved.single.width, 40);
+    expect(saved.single.height, 20);
+    expect(saved.single.createdAt, isNotNull);
+
+    final imagePage = await galleryAssets(
+      offset: 0,
+      limit: 10,
+      kinds: const [MediaKind.image],
+    );
+    expect(imagePage.every((a) => a.kind == MediaKind.image), isTrue);
+    if (testAlbum.id != null) {
+      final albumPage = await galleryAssets(
+        albumId: testAlbum.id,
+        offset: 0,
+        limit: 10,
+      );
+      expect(albumPage.any((a) => a.id == savedId), isTrue);
+    }
+    expect(await galleryAssets(offset: 100000, limit: 10), isEmpty);
+
+    final thumb = await galleryThumbnail(savedId, maxDimension: 64);
+    expect(thumb.path, isNotNull);
+    expect(File(thumb.path!).existsSync(), isTrue);
+    expect(thumb.width, lessThanOrEqualTo(64));
+    expect(thumb.height, lessThanOrEqualTo(64));
+    expect(thumb.kind, MediaKind.image);
+    final thumbSize = await decodeSize(await thumb.readBytes());
+    expect(thumbSize.width, lessThanOrEqualTo(64));
+    expect(thumbSize.height, lessThanOrEqualTo(64));
+    await thumb.release();
+
+    final full = await galleryFile(
+      savedId,
+      const MediaProcessingOptions(maxDimension: 32),
+    );
+    expect(full.path, isNotNull);
+    expect(full.width, lessThanOrEqualTo(32));
+    expect(full.height, lessThanOrEqualTo(32));
+    expect((await full.readBytes()).isNotEmpty, isTrue);
+    await full.release();
+
+    await expectLater(
+      galleryThumbnail('missing-gallery-asset-id'),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.galleryAssetNotFound,
+            )
+            .having((e) => e.operation, 'operation', 'gallery'),
+      ),
+    );
+
+    if (Platform.isAndroid) {
+      final deleted = await galleryDelete([savedId]);
+      expect(deleted, [savedId]);
+      final after = await galleryAssets(offset: 0, limit: 60);
+      expect(after.any((asset) => asset.id == savedId), isFalse);
+    }
   });
 
   testWidgets('pending result is null without a pending pick', (tester) async {

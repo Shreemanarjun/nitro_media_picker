@@ -2,32 +2,18 @@
 
 ### Added
 
-- Richer `MediaProcessingOptions`: `maxDimension` shorthand, `fit` (`ImageFit.contain` / `ImageFit.cover`), `aspectRatio`, normalized `CropRect`, `stripMetadata`, and `preserveAnimation`. Implemented in the Web canvas pipeline and the Android, Apple, Windows, and Linux native pipelines, including native bridge and generated code updates.
-- Operation handles: `MediaPicker.startPick`, `startCapture`, `startProcessFile`, `startProcessUri`, `startProcessBytes`, `startImportMedia` returning `PickOperation`, `ProcessingOperation`, and `SaveOperation` with event/progress streams, result futures, and cancellation.
-- Streaming `MediaPicker.saveAssetStream` with chunked file writes on native platforms, byte progress, cancellation, and cleanup of partial files; Web reports progress around the download anchor.
-- Optional capability interfaces in `platform.dart`: `AssetHandleResolver`, `CacheInspector`, `StreamingAssetSaver`, `MediaClipboardReader`, `AssetReleaser`, and `PickedAssetStreamer`, alongside `MediaSourceProcessor`.
-- Structured `MediaPickerException` fields: `operation` (`MediaPickerErrorOperation`), `isRetryable`, `details`, plus `isCanceled`, `isPermissionDenied`, and `withOperation`.
-- `PickedAssetHandle` / `PickedAsset.toHandle()` and `MediaPicker.openAssetHandle` for serializing assets across isolates and background workers.
-- Explicit `PickedAsset.release()` / `dispose()`, `MediaPicker.releaseAsset`, `MediaPicker.cacheInfo`, `MediaPicker.listCachedAssets`, `MediaCacheInfo`, and `CachedAssetInfo`. Native cache listing uses the new Nitro `cacheDirectory()` method; Web lists tracked blob URLs.
-- Clipboard and drop adapters: `ClipboardMediaSource`, `MediaPicker.readClipboardMedia`, `MediaPicker.importClipboard`, `MediaPicker.importMediaList`, plus Web helpers `readWebClipboardMedia`, `droppedWebMediaSources`, and `importDroppedWebMedia` in `package:nitro_media_picker/web.dart`.
-- True per-asset live streaming from native pick/capture through the Nitro `onPickedAsset` stream and `PickedAssetStreamer`; `PickAssetEvent.live` marks live events and final result events skip duplicates.
-- New `MediaSource` and `MediaPicker.importMedia` for path, URI, bytes, and browser `File` or `Blob` inputs across all platforms. Web adds `processWebFile`, `processWebBlob`, `WebFileMediaSource`, and `WebBlobMediaSource` through `package:nitro_media_picker/web.dart`.
-- `MediaPicker.pickStream` with typed `PickEvent`s (`PickStarted`, `PickProgressEvent`, `PickAssetEvent`, `PickFinished`, `PickCanceled`, `PickFailed`) and cancellation.
-- `PickedAsset.pipeTo(StreamSink<List<int>>)` for streaming chunks into a sink.
-- `PickedAsset.openRead({start, end, chunkSize})` and `readRange(start, [end])` for bounded, chunked reads on every platform. Native platforms stream from the cache file; Web slices the browser `Blob` one chunk at a time instead of materializing the full file in Dart memory.
-- `package:nitro_media_picker/web.dart` with typed `web.Blob` (`asset.blob`) and `web.File` (`asset.file`) access for custom Web chunking and DOM integration.
-- Web EXIF probing is bounded to a 256 KiB prefix so `includeExif` does not read a large JPEG fully into memory.
-- Upgraded `nitro` and `nitro_generator` to 1.0.0 with regenerated bridges.
+- Richer `MediaProcessingOptions` (`maxDimension`, `fit`, `aspectRatio`, `CropRect`, `stripMetadata`, `preserveAnimation`) on every platform.
+- Streaming reads and saves (`openRead`, `readRange`, `pipeTo`, `saveAssetStream`), operation handles (`PickOperation`, `ProcessingOperation`, `SaveOperation`), asset handles, release/cache inspection, and structured `MediaPickerException` fields.
+- `MediaSource`/`importMedia`, clipboard and drop adapters, typed Web `File`/`Blob` access, and `pickStream` with live native asset events.
+- Opt-in permission-gated gallery layer in `package:nitro_media_picker/gallery.dart`: permission status, albums, paginated assets, thumbnails, original files, save, and delete on Android MediaStore and iOS PhotoKit, with capability flags, gallery error codes, and a custom picker example screen.
+- DartNative support on Android and iOS and upgrade to `nitro` 1.0.0.
 
 ### Verified
 
-- Unit tests: 59 pass under `dart test` and `flutter test`. Browser tests: 27 pass under `dart2js` and `dart2wasm`.
-- Native integration suite: 26 tests pass on macOS, the iOS simulator, and the Android emulator.
-- Release builds: `flutter build macos --release` and `flutter build apk --release` succeed.
-- DartNative builds: `dn build apk --debug` and `dn build ios --debug --simulator` succeed.
-- Windows: all plugin C++ translation units compile with `x86_64-w64-mingw32-g++` against MinGW-w64 Windows/WIC/Media Foundation headers; not executed on a Windows host in this environment.
-- Linux: `libnitro_media_picker.so` builds on Ubuntu 24.04 with GTK3 and GdkPixbuf, and a native Dart FFI smoke test passes 20 checks covering capabilities, resize/crop/cover/aspect geometry, animation preservation, cache listing, handles, streaming saves, cancellation, video metadata, validation, and release.
-
+- Unit tests: 72 (`dart test` / `flutter test`). Web: 28 under `dart2js` and `dart2wasm`.
+- Integration: 28 on macOS and Android; iOS build verified (PhotoKit runtime requires a healthy simulator Photos service).
+- Flutter and DartNative Android apps confirmed on device: custom gallery picker selection/import in Flutter; permission, albums, assets, thumbnail, file, save, and delete in DartNative.
+- Release builds, DartNative Android/iOS builds, Windows MinGW compile, and Linux GTK3/GdkPixbuf build + native smoke test.
 
 ## 1.1.0
 

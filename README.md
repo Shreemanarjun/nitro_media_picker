@@ -23,6 +23,8 @@
 - Chunked `openRead` and `readRange` reads plus typed `pickStream` events, `MediaSource` imports, clipboard/drop adapters, and serializable `PickedAssetHandle`s on every platform.
 - Structured `MediaPickerException` with `operation`, `isRetryable`, and `details`.
 - Flutter and DartNative hosts on Android and iOS. The core package has no Flutter SDK dependency.
+- Opt-in gallery layer in `package:nitro_media_picker/gallery.dart` for custom picker UIs: permission status, albums, paginated assets, native thumbnails, original downloads, save, and delete on Android MediaStore and iOS PhotoKit. The system picker stays permission-free.
+- Custom picker example screen with album tabs, paginated grid, selection badges, limited-access banner, camera tile, and thumbnail cache sizing.
 
 ## Install
 
@@ -91,8 +93,15 @@ These tables describe the values returned by `MediaPicker.instance.capabilities`
 | `supportsExif` | Yes | Yes | Yes | Yes | No | Yes |
 | `supportsExifWrite` | Yes | Yes | Yes | No | No | No |
 | `supportsSaveToGallery` | Yes | No | No | No | No | No |
+| `supportsGallery` | Yes | Yes | No | No | No | No |
+| `supportsAlbums` | Yes | Yes | No | No | No | No |
+| `supportsGallerySave` | Yes | Yes | No | No | No | No |
+| `supportsGalleryDelete` | Yes | Yes | No | No | No | No |
+| `supportsLimitedAccess` | Yes on Android 14 and later | Yes | No | No | No | No |
 
 Requesting `OutputFormat.heic` or `OutputFormat.webp` where the matching capability is false throws `E_UNSUPPORTED_FORMAT`. Setting `maxVideoDuration` where `supportsVideoTrimming` is false throws `E_UNSUPPORTED_OPERATION`.
+
+The `supportsGallery`, `supportsAlbums`, `supportsGallerySave`, `supportsGalleryDelete`, and `supportsLimitedAccess` flags describe the opt-in gallery layer imported from `package:nitro_media_picker/gallery.dart`. The plain `nitro_media_picker.dart` import keeps the system picker permission-free on every platform.
 
 On Web, `supportsWebpOutput` is true because most browsers can encode WebP in canvas. Encoding calls throw `E_UNSUPPORTED_FORMAT` when the browser falls back to PNG.
 
@@ -272,6 +281,46 @@ dependencies:
 Run `dn pub get`. DartNative adds `NitroMediaPickerPlugin` to the generated Android plugin registrant. The Dart API needs no extra registrant call: import `package:nitro_media_picker/nitro_media_picker.dart` and use the quick-start code.
 
 On Android the plugin registers through `NitroMediaPickerPlugin`, tracks the foreground activity with `Application.ActivityLifecycleCallbacks`, and launches each picker or camera request from the transparent `MediaPickerActivity`. On iOS `NitroMediaPickerImpl` self-registers through `NitroMediaPickerRegistry`. The Android and iOS permission setup above applies unchanged. Web is not a DartNative target for this package.
+
+### Gallery layer permissions
+
+The system picker (`nitro_media_picker.dart`) needs no photo-library permission. The opt-in gallery layer (`gallery.dart`) is implemented on Android with MediaStore and on iOS with PhotoKit. It is the only layer that reads the library directly, so the host app declares these permissions itself; the plugin manifest and podspec declare none of them.
+
+Android `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+<uses-permission
+    android:name="android.permission.READ_EXTERNAL_STORAGE"
+    android:maxSdkVersion="32" />
+<uses-permission
+    android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+    android:maxSdkVersion="28" />
+```
+
+iOS `Info.plist`:
+
+```xml
+<key>NSPhotoLibraryUsageDescription</key>
+<string>Read your photo library to show media in the custom picker.</string>
+<key>NSPhotoLibraryAddUsageDescription</key>
+<string>Save edited photos and videos to your photo library.</string>
+```
+
+Call `galleryPermission(request: true)` before reading. On Android 14 and iOS the user can choose limited access; `GalleryPermission.limited` means the gallery methods still work on the selected assets. Missing manifest permissions or Info.plist usage strings throw `E_GALLERY_MISSING_PERMISSION`. The example app grants permissions before integration tests:
+
+```bash
+# Android (after installing the example APK)
+adb shell pm grant dev.shreeman.nitro_media_picker_example android.permission.READ_MEDIA_IMAGES
+adb shell pm grant dev.shreeman.nitro_media_picker_example android.permission.READ_MEDIA_VIDEO
+adb shell pm grant dev.shreeman.nitro_media_picker_example android.permission.READ_MEDIA_VISUAL_USER_SELECTED
+
+# iOS simulator (after installing the example app)
+xcrun simctl privacy <udid> grant photos dev.shreeman.nitroMediaPickerExample
+xcrun simctl privacy <udid> grant photos-add dev.shreeman.nitroMediaPickerExample
+```
 
 ### Permission errors
 
@@ -475,6 +524,11 @@ A pre-canceled token fails before the picker opens. When a wait is canceled whil
 | `supportsExif` | `includeExif` returns metadata beyond basic dimensions. |
 | `supportsExifWrite` | `includeExif` writes metadata into re-encoded files. |
 | `supportsSaveToGallery` | `saveToGallery` can copy an asset to the system gallery or photo library. |
+| `supportsGallery` | The opt-in `gallery.dart` layer can read the photo library. |
+| `supportsAlbums` | `galleryAlbums` returns albums with counts and covers. |
+| `supportsGallerySave` | `gallerySave` can write into the photo library. |
+| `supportsGalleryDelete` | `galleryDelete` can remove gallery assets. |
+| `supportsLimitedAccess` | The platform can report limited photo-library access. |
 
 `MediaPickerCapabilities.none` sets every flag to `false`. Every operation catches unsupported states before it opens system UI. `pickMedia` and `captureMedia` throw `E_UNSUPPORTED_FORMAT` when `format` is `heic` or `webp` and the matching capability is false. They throw `E_UNSUPPORTED_OPERATION` when the required capability is false.
 
@@ -505,6 +559,14 @@ Every failure throws `MediaPickerException` with these fields:
 | `E_NOT_IMPLEMENTED` | A backend operation is not implemented. |
 | `E_SETUP_REQUIRED` | The native plugin is not attached. |
 | `E_UNKNOWN` | Any other platform error. |
+| `E_GALLERY_UNAVAILABLE` | The gallery layer is not supported on this platform. |
+| `E_GALLERY_PERMISSION_REQUIRED` | `galleryPermission(request: true)` has not been granted yet. |
+| `E_GALLERY_PERMISSION_DENIED` | Photo-library permission was denied. |
+| `E_GALLERY_PERMISSION_RESTRICTED` | Photo-library access is restricted by the device. |
+| `E_GALLERY_MISSING_PERMISSION` | The host manifest or Info.plist is missing a required gallery permission/usage string. |
+| `E_GALLERY_ASSET_NOT_FOUND` | The gallery asset id no longer exists or cannot be read. |
+| `E_GALLERY_ALBUM_NOT_FOUND` | The gallery album id no longer exists. |
+| `E_GALLERY_OPERATION_FAILED` | A gallery thumbnail, fetch, save, or delete operation failed. |
 
 User dismissal is not an error. `pickMedia` and `captureMedia` resolve with `PickResult.canceled()`.
 
@@ -670,6 +732,50 @@ Native streams chunks from `openRead` to a temporary file with `TransferProgress
 
 Copies the asset into `MediaStore` on Android. Images go to Pictures and videos go to Videos. On Android 10 and later, this uses the pending flag and needs no storage permission. On older versions, `WRITE_EXTERNAL_STORAGE` is required and a missing permission throws `E_PERMISSION_DENIED`. Returns `true` on success. Other platforms throw `E_UNSUPPORTED_OPERATION`.
 
+### Gallery and custom picker
+
+Import `package:nitro_media_picker/gallery.dart` for the opt-in photo-library API. It is separate from the system picker so apps that only call `pickMedia` never import gallery code or request photo permissions. The core library remains free of Flutter SDK dependencies; build widgets in the host app (see `example/lib/gallery_picker_screen.dart`).
+
+```dart
+import 'package:nitro_media_picker/gallery.dart';
+
+final permission = await galleryPermission(request: true);
+if (!permission.canRead) return; // denied, restricted, or notDetermined
+
+final albums = await galleryAlbums();
+final assets = await galleryAssets(
+  albumId: albums.first.id, // null = all assets
+  offset: 0,
+  limit: 60,
+  kinds: const [MediaKind.image, MediaKind.video],
+);
+for (final asset in assets) {
+  final thumb = await galleryThumbnail(asset.id, maxDimension: 256);
+  final image = Image.file(File(thumb.path!)); // small cached JPEG
+}
+final picked = await galleryFile(assets.first.id, const MediaProcessingOptions(maxDimension: 2048));
+final savedId = await gallerySave(picked, albumName: 'My App');
+final deleted = await galleryDelete([savedId]); // ids actually removed
+```
+
+| Top-level function | MediaPicker method | Behavior |
+| --- | --- | --- |
+| `galleryPermission({request})` | `galleryPermission` | Returns `GalleryPermission`: `notDetermined`, `denied`, `restricted`, `limited`, or `granted`. `request: true` shows the system prompt when needed. |
+| `galleryAlbums()` | `galleryAlbums` | Lists `GalleryAlbum(id, name, assetCount, coverAssetId)`. The first entry is the synthetic all-assets album with `id == null`; use `coverAssetId` with `galleryThumbnail` for cover images. |
+| `galleryAssets({albumId, offset, limit, kinds})` | `galleryAssets` | Reads one newest-first page of `GalleryAsset(id, kind, fileName, mimeType, width, height, durationMs, sizeBytes, createdAt)`. Defaults: `offset: 0`, `limit: 60`, both media kinds. A short page means the end was reached. |
+| `galleryThumbnail(assetId, {maxDimension, quality})` | `galleryThumbnail` | Generates a small cached JPEG `PickedAsset`; its `path` can be passed to `Image.file`. Native thumbnails stay small and do not copy full originals into Dart. |
+| `galleryFile(assetId, [options])` | `galleryFile` | Fetches the original into the cache and runs it through `MediaProcessingOptions` (including iCloud download on iOS). Returns a `PickedAsset`. |
+| `gallerySave(assetOrBytes, {albumName, fileName, fileExtension})` | `gallerySave` | Saves a `PickedAsset` or `Uint8List` into the library, optionally in a named album (created when missing). Returns the new asset id. |
+| `galleryDelete(assetIds)` | `galleryDelete` | Deletes assets and returns only the ids actually removed. Declined system confirmation (iOS) or undeletable media (Android) returns fewer or no ids instead of throwing. |
+
+Gallery platforms:
+
+- **Android** reads `MediaStore.Images` and `MediaStore.Video`, groups albums by bucket, loads thumbnails with `ContentResolver.loadThumbnail` / `BitmapFactory` / `MediaMetadataRetriever`, copies originals through the existing processing pipeline, inserts into `MediaStore` under `Pictures/<album>` or `Movies/<album>`, and deletes app-owned media entries. Android 14 partial access reports `GalleryPermission.limited`.
+- **iOS** uses PhotoKit (`PHAsset`, `PHAssetCollection`, `PHAssetResourceManager`, `PHImageManager`). `galleryFile` downloads iCloud-hosted originals with `isNetworkAccessAllowed`. `gallerySave` requests add-only authorization and creates/finds the named album. `galleryDelete` uses the system confirmation and returns an empty list when declined.
+- **macOS, Windows, Linux, and Web** report the gallery capability flags as `false` and throw `E_GALLERY_UNAVAILABLE` with operation `gallery`.
+
+The example custom picker (`example/lib/gallery_picker_screen.dart`, opened by **Custom gallery picker** in the example app) shows the intended UI flow: permission gate, limited-access banner, album chips with cover thumbnails and counts, a paginated `SliverGrid` with selection badges and a max count, a camera tile, `Image.file` thumbnails with `cacheWidth`/`cacheHeight` sized to the device pixel ratio, and `galleryFile` import for only the selected items.
+
 ### Android pending results
 
 ```dart
@@ -714,6 +820,8 @@ final picker = MediaPicker(platform: fake);
 
 `FakeMediaPickerPlatform.fakeAsset(...)` builds a `PickedAsset` backed by an in-memory byte reader.
 
+`FakeGalleryMediaPickerPlatform` wraps a `FakeMediaPickerPlatform` and adds `GalleryPlatform` with configurable `galleryPermissionValue`, `galleryAlbumsValue`, `galleryAssetsValue`, `galleryThumbnailValue`, `galleryFileValue`, `gallerySavedId`, and `galleryDeleteResult` fields plus recorded gallery call arguments. It is separate because `FakeMediaPickerPlatform.galleryAssets` is the recorded save-to-gallery list.
+
 Constructor fields can be changed between calls: `capabilitiesValue`, `pickResult`, `captureResult`, `pendingResult`, `hasPendingPickValue`, `thumbnailResult`, `clearCacheResult`, `pruneResult`, `saveToGalleryResult`, `cancelResult`, `processedAsset`, `uriError`, `resolvedAsset`, `cacheInfoValue`, `cachedAssetsValue`, and `clipboardMedia`.
 
 Recorded state includes `capabilitiesCalls`, `lastPickOptions`, `lastCaptureOptions`, `lastPendingTimeout`, `lastProcessingOptions`, `lastProcessFile`, `lastProcessUri`, `lastProcessedBytes`, `lastProcessedExtension`, `lastSavedPath`, `deletedAssets`, `savedAssets`, `thumbnailAssets`, `lastThumbnailMaxDimension`, `lastThumbnailTimeMs`, `lastPruneMaxAge`, `lastPruneMaxBytes`, `galleryAssets`, and `cancelActivePickerCalls`.
@@ -735,6 +843,7 @@ Dart code splits the package into a facade, a platform contract, and two backend
 - `lib/src/platform.dart` defines `MediaPickerPlatform`.
 - `lib/src/backend_native.dart` maps Dart calls to `NitroMediaPicker` and the platform implementations in Kotlin, Swift, and C++.
 - `lib/src/backend_web.dart` implements the Web backend with `package:web` and browser APIs. It never loads the native library.
+- `lib/src/gallery.dart` and `lib/gallery.dart` add the opt-in gallery facade and top-level functions. Android implements it in `GalleryProvider.kt` (MediaStore); iOS implements it in `GalleryPhotoKit.swift` (PhotoKit).
 
 The native spec is `lib/src/nitro_media_picker.native.dart`. Nitro generates the Dart, Kotlin, Swift, and C++ bridge code. Native methods marked `@nitroNativeAsync` run off the UI thread and post their result to a Dart port. The facade caches `MediaPickerCapabilities` so each call does not repeat capability queries. Native pickers emit each finished asset on the `onPickedAsset` Nitro stream so `pickStream`/`PickOperation` can forward live `PickAssetEvent`s before the full result returns.
 
@@ -819,12 +928,12 @@ These commands run the unit tests, browser tests, and native integration tests. 
 
 ```bash
 flutter analyze
-flutter test test/models_test.dart
-dart test test/models_test.dart
+flutter test test/models_test.dart test/gallery_test.dart
+dart test test/models_test.dart test/gallery_test.dart
 cd example && flutter analyze && cd ..
 ```
 
-The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 59 tests. They cover option validation (including `maxDimension`, `fit`, `aspectRatio`, `CropRect`, `stripMetadata`, and `preserveAnimation`), presets, value semantics, `ExifMetadata` normalization, structured errors, capability gating, pending-result states, chunked `openRead`, `readRange`, `pipeTo`, `importMedia` sources, clipboard sources, `pickStream` events and cancellation, live asset deduplication, per-operation handles, streaming saves, asset handles, release callbacks, cache inspection, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
+The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 59 tests. They cover option validation (including `maxDimension`, `fit`, `aspectRatio`, `CropRect`, `stripMetadata`, and `preserveAnimation`), presets, value semantics, `ExifMetadata` normalization, structured errors, capability gating, pending-result states, chunked `openRead`, `readRange`, `pipeTo`, `importMedia` sources, clipboard sources, `pickStream` events and cancellation, live asset deduplication, per-operation handles, streaming saves, asset handles, release callbacks, cache inspection, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`. `test/gallery_test.dart` adds 13 tests for gallery models, capability flags, facade gating, validation, permission delegation, album/asset pagination, thumbnail/file/save/delete behavior, and top-level routing with `FakeGalleryMediaPickerPlatform`.
 
 ### Browser tests
 
@@ -835,7 +944,7 @@ dart test -p chrome test/web_backend_test.dart
 dart test -p chrome -c dart2wasm test/web_backend_test.dart
 ```
 
-The browser suite contains 27 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `maxDimension`/contain/cover/aspect/crop geometry, metadata stripping, animated GIF preservation, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processWebFile`, `processWebBlob`, `WebFileMediaSource`, `WebBlobMediaSource`, `processUri`, blob URL cache tracking, `cacheInfo`, `listCachedAssets`, release, serialized handles, streaming saves, drop adapters, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
+The browser suite contains 28 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `maxDimension`/contain/cover/aspect/crop geometry, metadata stripping, animated GIF preservation, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processWebFile`, `processWebBlob`, `WebFileMediaSource`, `WebBlobMediaSource`, `processUri`, blob URL cache tracking, `cacheInfo`, `listCachedAssets`, release, serialized handles, streaming saves, drop adapters, gallery-unavailable gating, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
 
 ### Native integration tests
 
@@ -848,7 +957,7 @@ flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
 flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
-List simulators and Android devices with `flutter devices`. The suite has 26 tests and covers resizing, passthrough copies, rich processing options (`maxDimension`, contain/cover, aspect ratio, crop, metadata stripping, animation preservation), HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `importMedia` for bytes, path, and URI sources, chunked `openRead` and `readRange`, `ProcessingOperation` progress, `generateThumbnail`, cache inspection, serialized asset handles, release, streaming saves with progress and cancellation, structured error operations, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
+List simulators and Android devices with `flutter devices`. Before running the gallery tests on a device, grant photo-library permission as shown in [Gallery layer permissions](#gallery-layer-permissions). The suite has 28 tests and covers resizing, passthrough copies, rich processing options (`maxDimension`, contain/cover, aspect ratio, crop, metadata stripping, animation preservation), HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `importMedia` for bytes, path, and URI sources, chunked `openRead` and `readRange`, `ProcessingOperation` progress, `generateThumbnail`, cache inspection, serialized asset handles, release, streaming saves with progress and cancellation, structured error operations, gallery capabilities, media-library permission, save/albums/assets/thumbnail/file/delete, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
 
 The Android run also processes `example/assets/large_6000x5000.jpg`, a 30 MP image. It checks that the 96 MB decoded-bitmap budget produces a 3000 by 2500 result. Other platforms skip that test.
 

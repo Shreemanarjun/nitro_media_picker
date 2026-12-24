@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:nitro_media_picker/nitro_media_picker.dart';
 
+import 'gallery_picker_screen.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MediaPickerDemoApp());
@@ -67,6 +69,23 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
       _assets = const [];
       _status = 'Cleared $n cached file(s)';
     });
+  }
+
+  Future<void> _openGallery() async {
+    final result = await Navigator.of(context).push<List<PickedAsset>>(
+      MaterialPageRoute(
+        builder: (_) => const GalleryPickerScreen(maxSelection: 5),
+      ),
+    );
+    if (!mounted) return;
+    if (result == null || result.isEmpty) {
+      setState(() => _status = 'Custom gallery: canceled');
+    } else {
+      setState(() {
+        _assets = result;
+        _status = 'Custom gallery: ${result.length} item(s)';
+      });
+    }
   }
 
   @override
@@ -180,6 +199,10 @@ class _MediaPickerPageState extends State<MediaPickerPage> {
                           ),
                     child: const Text('Pick photo as HEIC'),
                   ),
+                OutlinedButton(
+                  onPressed: !_busy ? _openGallery : null,
+                  child: const Text('Custom gallery picker'),
+                ),
                 OutlinedButton(
                   onPressed: !_busy ? _clearCache : null,
                   child: const Text('Clear cache'),

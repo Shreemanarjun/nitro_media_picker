@@ -133,6 +133,11 @@ inline NativeCapabilities makeCapabilities(bool canCapture, bool supportsExif) {
     c.supportsExif = supportsExif;
     c.supportsExifWrite = false;
     c.supportsSaveToGallery = false;
+    c.supportsGallery = false;
+    c.supportsAlbums = false;
+    c.supportsGallerySave = false;
+    c.supportsGalleryDelete = false;
+    c.supportsLimitedAccess = false;
     return c;
 }
 

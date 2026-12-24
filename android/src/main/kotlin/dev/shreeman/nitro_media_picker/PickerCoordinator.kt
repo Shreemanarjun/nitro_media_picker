@@ -48,6 +48,7 @@ internal fun extractUris(data: Intent?): List<Uri> {
 internal object PickerCoordinator {
     const val REQ_PICK = 0x4D50
     const val REQ_CAPTURE = 0x4D51
+    const val REQ_GALLERY_PERMISSION = 0x4D52
 
     private const val PREFS = "nitro_media_picker_state"
     private const val KEY_REQUEST = "pending_request"
@@ -63,6 +64,7 @@ internal object PickerCoordinator {
     private var pendingPick: CancellableContinuation<ActivityResult>? = null
     private var pendingCapture: CancellableContinuation<ActivityResult>? = null
     private var pendingResultWaiter: CancellableContinuation<List<PickedMedia>>? = null
+    private var pendingGalleryPermission: CancellableContinuation<IntArray>? = null
 
     private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityResumed(activity: Activity) {
@@ -222,6 +224,55 @@ internal object PickerCoordinator {
                 if (wasPending && cont.isActive) {
                     cont.resumeWithException(
                         IllegalStateException("E_PRESENTATION_FAILED: Could not open the picker or camera: ${e.message}")
+                    )
+                }
+            }
+        }
+    }
+
+    fun onGalleryPermissionResult(grantResults: IntArray) {
+        val cont = synchronized(lock) {
+            val pending = pendingGalleryPermission
+            pendingGalleryPermission = null
+            pending
+        }
+        if (cont != null && cont.isActive) cont.resume(grantResults)
+    }
+
+    suspend fun requestGalleryPermissions(
+        context: Context,
+        permissions: Array<String>,
+    ): IntArray = withContext(Dispatchers.Main.immediate) {
+        suspendCancellableCoroutine { cont ->
+            synchronized(lock) { pendingGalleryPermission = cont }
+            cont.invokeOnCancellation {
+                synchronized(lock) {
+                    if (pendingGalleryPermission === cont) pendingGalleryPermission = null
+                }
+            }
+            try {
+                val launcher: Context = synchronized(lock) { currentActivity } ?: context
+                val helper = Intent(launcher, MediaPickerActivity::class.java)
+                    .putExtra(MediaPickerActivity.EXTRA_REQUEST_CODE, REQ_GALLERY_PERMISSION)
+                    .putExtra(MediaPickerActivity.EXTRA_GALLERY_PERMISSIONS, permissions)
+                if (launcher !is Activity) {
+                    helper.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                launcher.startActivity(helper)
+            } catch (e: Throwable) {
+                val wasPending = synchronized(lock) {
+                    if (pendingGalleryPermission === cont) {
+                        pendingGalleryPermission = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (wasPending && cont.isActive) {
+                    cont.resumeWithException(
+                        IllegalStateException(
+                            "E_GALLERY_OPERATION_FAILED: Could not request gallery permission: ${e.message}"
+                        )
                     )
                 }
             }

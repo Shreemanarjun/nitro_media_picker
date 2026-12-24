@@ -19,6 +19,9 @@ import nitro.nitro_media_picker_module.NativeCachePruneResult
 import nitro.nitro_media_picker_module.NativeCameraDevice
 import nitro.nitro_media_picker_module.NativeCapabilities
 import nitro.nitro_media_picker_module.NativeCaptureOptions
+import nitro.nitro_media_picker_module.NativeGalleryAlbum
+import nitro.nitro_media_picker_module.NativeGalleryAsset
+import nitro.nitro_media_picker_module.NativeGalleryPermission
 import nitro.nitro_media_picker_module.NativeMediaKind
 import nitro.nitro_media_picker_module.NativePickerOptions
 import nitro.nitro_media_picker_module.NativeProgress
@@ -55,6 +58,11 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         supportsExif = true,
         supportsExifWrite = true,
         supportsSaveToGallery = true,
+        supportsGallery = true,
+        supportsAlbums = true,
+        supportsGallerySave = true,
+        supportsGalleryDelete = true,
+        supportsLimitedAccess = Build.VERSION.SDK_INT >= 34,
     )
 
     private val _onProgress = MutableSharedFlow<NativeProgress>(extraBufferCapacity = 16)
@@ -265,6 +273,93 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
             throw e
         }
     }
+
+    override suspend fun galleryPermission(request: Boolean): NativeGalleryPermission {
+        val context = PickerCoordinator.requireContext()
+        val current = GalleryProvider.permissionStatus(context)
+        if (!request) return current
+        val missing = GalleryProvider.missingDeclarations(context)
+        if (missing.isNotEmpty()) {
+            throw IllegalStateException(
+                "E_GALLERY_MISSING_PERMISSION: Add ${missing.joinToString()} to AndroidManifest.xml",
+            )
+        }
+        if (current == NativeGalleryPermission.GRANTED || current == NativeGalleryPermission.LIMITED) {
+            return current
+        }
+        GalleryProvider.markRequested(context)
+        val toRequest = GalleryProvider.permissionsToRequest(context)
+        if (toRequest.isNotEmpty()) {
+            PickerCoordinator.requestGalleryPermissions(context, toRequest)
+        }
+        return GalleryProvider.permissionStatus(context)
+    }
+
+    override suspend fun galleryAlbums(): List<NativeGalleryAlbum> =
+        withContext(Dispatchers.IO) {
+            GalleryProvider.albums(PickerCoordinator.requireContext())
+        }
+
+    override suspend fun galleryAssets(
+        albumId: String,
+        offset: Long,
+        limit: Long,
+        allowImages: Boolean,
+        allowVideos: Boolean,
+    ): List<NativeGalleryAsset> = withContext(Dispatchers.IO) {
+        GalleryProvider.assets(
+            PickerCoordinator.requireContext(),
+            albumId,
+            offset.toInt(),
+            limit.toInt(),
+            allowImages,
+            allowVideos,
+        )
+    }
+
+    override suspend fun galleryThumbnail(
+        assetId: String,
+        maxDimension: Long,
+        quality: Double,
+    ): PickedMedia = withContext(Dispatchers.IO) {
+        GalleryProvider.thumbnail(
+            PickerCoordinator.requireContext(),
+            assetId,
+            maxDimension.toInt(),
+            quality,
+        )
+    }
+
+    override suspend fun galleryFile(
+        assetId: String,
+        options: NativePickerOptions,
+    ): PickedMedia = withContext(Dispatchers.IO) {
+        GalleryProvider.file(
+            PickerCoordinator.requireContext(),
+            assetId,
+            options,
+        )
+    }
+
+    override suspend fun gallerySave(
+        data: ByteArray,
+        fileExtension: String,
+        fileName: String,
+        albumName: String,
+    ): String = withContext(Dispatchers.IO) {
+        GalleryProvider.save(
+            PickerCoordinator.requireContext(),
+            data,
+            fileExtension,
+            fileName,
+            albumName,
+        )
+    }
+
+    override suspend fun galleryDelete(assetIds: List<String>): List<String> =
+        withContext(Dispatchers.IO) {
+            GalleryProvider.delete(PickerCoordinator.requireContext(), assetIds)
+        }
 
     // MARK: - Intents
 

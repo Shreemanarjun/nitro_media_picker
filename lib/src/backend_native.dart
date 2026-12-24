@@ -77,6 +77,29 @@ NativePickerOptions _processingOptions(
   preserveAnimation: p.preserveAnimation,
 );
 
+NativePickerOptions _galleryOptions(MediaProcessingOptions p) =>
+    NativePickerOptions(
+      allowImages: true,
+      allowVideos: true,
+      selectionLimit: 1,
+      orderedSelection: false,
+      maxWidth: p.effectiveMaxWidth ?? 0,
+      maxHeight: p.effectiveMaxHeight ?? 0,
+      quality: p.quality,
+      format: _format(p.format),
+      includeExif: p.includeExif,
+      maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
+      fitMode: p.fit == ImageFit.cover ? 1 : 0,
+      aspectRatio: p.aspectRatio ?? 0,
+      hasCrop: p.crop != null,
+      cropLeft: p.crop?.left ?? 0,
+      cropTop: p.crop?.top ?? 0,
+      cropRight: p.crop?.right ?? 1,
+      cropBottom: p.crop?.bottom ?? 1,
+      stripMetadata: p.stripMetadata,
+      preserveAnimation: p.preserveAnimation,
+    );
+
 NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
   final p = o.processing;
   return NativeCaptureOptions(
@@ -203,6 +226,37 @@ PickResult _result(List<PickedMedia> media) =>
         ? const PickResult.canceled()
         : PickResult.picked(media.map(_asset).toList(growable: false));
 
+GalleryPermission _galleryPermission(NativeGalleryPermission permission) =>
+    switch (permission) {
+      NativeGalleryPermission.notDetermined => GalleryPermission.notDetermined,
+      NativeGalleryPermission.denied => GalleryPermission.denied,
+      NativeGalleryPermission.restricted => GalleryPermission.restricted,
+      NativeGalleryPermission.limited => GalleryPermission.limited,
+      NativeGalleryPermission.granted => GalleryPermission.granted,
+    };
+
+GalleryAlbum _galleryAlbum(NativeGalleryAlbum album) => GalleryAlbum(
+  id: album.id.isEmpty ? null : album.id,
+  name: album.name,
+  assetCount: album.assetCount,
+  coverAssetId: album.coverAssetId.isEmpty ? null : album.coverAssetId,
+);
+
+GalleryAsset _galleryAsset(NativeGalleryAsset asset) => GalleryAsset(
+  id: asset.id,
+  kind: _publicKind(asset.kind),
+  fileName: asset.fileName,
+  mimeType: asset.mimeType,
+  width: asset.width,
+  height: asset.height,
+  durationMs: asset.durationMs,
+  sizeBytes: asset.sizeBytes,
+  createdAt:
+      asset.createdAtMs > 0
+          ? DateTime.fromMillisecondsSinceEpoch(asset.createdAtMs)
+          : null,
+);
+
 Future<T> _guard<T>(Future<T> Function() run) async {
   try {
     return await run();
@@ -234,7 +288,8 @@ class NativeMediaPickerPlatform
         AssetHandleResolver,
         CacheInspector,
         StreamingAssetSaver,
-        PickedAssetStreamer {
+        PickedAssetStreamer,
+        GalleryPlatform {
   const NativeMediaPickerPlatform();
 
   @override
@@ -255,6 +310,11 @@ class NativeMediaPickerPlatform
       supportsExif: c.supportsExif,
       supportsExifWrite: c.supportsExifWrite,
       supportsSaveToGallery: c.supportsSaveToGallery,
+      supportsGallery: c.supportsGallery,
+      supportsAlbums: c.supportsAlbums,
+      supportsGallerySave: c.supportsGallerySave,
+      supportsGalleryDelete: c.supportsGalleryDelete,
+      supportsLimitedAccess: c.supportsLimitedAccess,
     );
   });
 
@@ -615,4 +675,82 @@ class NativeMediaPickerPlatform
       }
     }
   });
+
+  @override
+  Future<GalleryPermission> galleryPermission({bool request = false}) =>
+      _guard(() async {
+        final permission = await NitroMediaPicker.instance.galleryPermission(
+          request,
+        );
+        return _galleryPermission(permission);
+      });
+
+  @override
+  Future<List<GalleryAlbum>> galleryAlbums() => _guard(() async {
+    final albums = await NitroMediaPicker.instance.galleryAlbums();
+    return albums.map(_galleryAlbum).toList(growable: false);
+  });
+
+  @override
+  Future<List<GalleryAsset>> galleryAssets({
+    String? albumId,
+    required int offset,
+    required int limit,
+    required bool allowImages,
+    required bool allowVideos,
+  }) => _guard(() async {
+    final assets = await NitroMediaPicker.instance.galleryAssets(
+      albumId ?? '',
+      offset,
+      limit,
+      allowImages,
+      allowVideos,
+    );
+    return assets.map(_galleryAsset).toList(growable: false);
+  });
+
+  @override
+  Future<PickedAsset> galleryThumbnail(
+    String assetId, {
+    required int maxDimension,
+    required double quality,
+  }) => _guard(() async {
+    final asset = await NitroMediaPicker.instance.galleryThumbnail(
+      assetId,
+      maxDimension,
+      quality,
+    );
+    return _asset(asset);
+  });
+
+  @override
+  Future<PickedAsset> galleryFile(
+    String assetId,
+    MediaProcessingOptions options,
+  ) => _guard(() async {
+    final asset = await NitroMediaPicker.instance.galleryFile(
+      assetId,
+      _galleryOptions(options),
+    );
+    return _asset(asset);
+  });
+
+  @override
+  Future<String> gallerySave({
+    required Uint8List bytes,
+    required String fileExtension,
+    required String fileName,
+    String? albumName,
+  }) => _guard(
+    () => NitroMediaPicker.instance.gallerySave(
+      bytes,
+      fileExtension,
+      fileName,
+      albumName ?? '',
+    ),
+  );
+
+  @override
+  Future<List<String>> galleryDelete(List<String> assetIds) =>
+      _guard(() => NitroMediaPicker.instance.galleryDelete(assetIds));
 }

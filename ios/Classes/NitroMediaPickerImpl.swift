@@ -64,7 +64,12 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             supportsPendingResult: false,
             supportsExif: true,
             supportsExifWrite: true,
-            supportsSaveToGallery: false
+            supportsSaveToGallery: false,
+            supportsGallery: true,
+            supportsAlbums: true,
+            supportsGallerySave: true,
+            supportsGalleryDelete: true,
+            supportsLimitedAccess: true
         )
     }
 
@@ -422,6 +427,92 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             return [try MPImageProcessor.processFile(url: temp, options: pickOptions, assetId: assetId)]
         }
         throw MPErrors.make("E_PROCESSING_FAILED", "The picker returned no media")
+    }
+
+    // MARK: - Gallery
+
+    public func galleryPermission(request: Bool) async throws -> NativeGalleryPermission {
+        return try await GalleryPhotoKit.permission(request: request)
+    }
+
+    public func galleryAlbums() async throws -> [NativeGalleryAlbum] {
+        try await requireGalleryRead()
+        return try GalleryPhotoKit.albums()
+    }
+
+    public func galleryAssets(
+        albumId: String,
+        offset: Int64,
+        limit: Int64,
+        allowImages: Bool,
+        allowVideos: Bool
+    ) async throws -> [NativeGalleryAsset] {
+        try await requireGalleryRead()
+        return try GalleryPhotoKit.assets(
+            albumId: albumId,
+            offset: offset,
+            limit: limit,
+            allowImages: allowImages,
+            allowVideos: allowVideos
+        )
+    }
+
+    public func galleryThumbnail(
+        assetId: String,
+        maxDimension: Int64,
+        quality: Double
+    ) async throws -> PickedMedia {
+        try await requireGalleryRead()
+        return try await GalleryPhotoKit.thumbnail(
+            assetId: assetId,
+            maxDimension: maxDimension,
+            quality: quality
+        )
+    }
+
+    public func galleryFile(
+        assetId: String,
+        options: NativePickerOptions
+    ) async throws -> PickedMedia {
+        try await requireGalleryRead()
+        return try await GalleryPhotoKit.file(assetId: assetId, options: options)
+    }
+
+    public func gallerySave(
+        data: Data,
+        fileExtension: String,
+        fileName: String,
+        albumName: String
+    ) async throws -> String {
+        return try await GalleryPhotoKit.save(
+            data: data,
+            fileExtension: fileExtension,
+            fileName: fileName,
+            albumName: albumName
+        )
+    }
+
+    public func galleryDelete(assetIds: [String]) async throws -> [String] {
+        return try await GalleryPhotoKit.delete(assetIds)
+    }
+
+    private func requireGalleryRead() async throws {
+        switch try await GalleryPhotoKit.permission(request: false) {
+        case .granted, .limited:
+            return
+        case .notDetermined:
+            throw MPErrors.make(
+                "E_GALLERY_PERMISSION_REQUIRED",
+                "Photo library permission is required; call galleryPermission(request: true)"
+            )
+        case .denied:
+            throw MPErrors.make("E_GALLERY_PERMISSION_DENIED", "Photo library permission was denied")
+        case .restricted:
+            throw MPErrors.make(
+                "E_GALLERY_PERMISSION_RESTRICTED",
+                "Photo library access is restricted on this device"
+            )
+        }
     }
 
     // MARK: - Pending result / cache

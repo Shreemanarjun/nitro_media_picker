@@ -57,7 +57,12 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             supportsPendingResult: false,
             supportsExif: true,
             supportsExifWrite: true,
-            supportsSaveToGallery: false
+            supportsSaveToGallery: false,
+            supportsGallery: false,
+            supportsAlbums: false,
+            supportsGallerySave: false,
+            supportsGalleryDelete: false,
+            supportsLimitedAccess: false
         )
     }
 
@@ -264,6 +269,61 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             return [media]
         }
         return [try MPImageProcessor.processFile(url: url, options: pickOptions)]
+    }
+
+    // MARK: - Gallery (not implemented on macOS)
+
+    private func galleryUnavailable<T>() throws -> T {
+        throw MPErrors.make(
+            "E_GALLERY_UNAVAILABLE",
+            "Photo library gallery access is not implemented on macOS"
+        )
+    }
+
+    public func galleryPermission(request: Bool) async throws -> NativeGalleryPermission {
+        return try galleryUnavailable()
+    }
+
+    public func galleryAlbums() async throws -> [NativeGalleryAlbum] {
+        return try galleryUnavailable()
+    }
+
+    public func galleryAssets(
+        albumId: String,
+        offset: Int64,
+        limit: Int64,
+        allowImages: Bool,
+        allowVideos: Bool
+    ) async throws -> [NativeGalleryAsset] {
+        return try galleryUnavailable()
+    }
+
+    public func galleryThumbnail(
+        assetId: String,
+        maxDimension: Int64,
+        quality: Double
+    ) async throws -> PickedMedia {
+        return try galleryUnavailable()
+    }
+
+    public func galleryFile(
+        assetId: String,
+        options: NativePickerOptions
+    ) async throws -> PickedMedia {
+        return try galleryUnavailable()
+    }
+
+    public func gallerySave(
+        data: Data,
+        fileExtension: String,
+        fileName: String,
+        albumName: String
+    ) async throws -> String {
+        return try galleryUnavailable()
+    }
+
+    public func galleryDelete(assetIds: [String]) async throws -> [String] {
+        return try galleryUnavailable()
     }
 
     // MARK: - Pending result / cache

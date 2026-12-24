@@ -70,5 +70,9 @@
 	<string>This app uses the camera to capture photos and videos.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>This app uses the microphone when recording videos.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>This app shows your photo library in the custom gallery picker.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>This app saves edited media to your photo library.</string>
 </dict>
 </plist>

@@ -14,6 +14,55 @@ enum NativeOutputFormat { original, jpeg, png, heic, webp }
 @HybridEnum()
 enum NativeCameraDevice { back, front }
 
+@HybridEnum()
+enum NativeGalleryPermission {
+  notDetermined,
+  denied,
+  restricted,
+  limited,
+  granted,
+}
+
+@HybridRecord()
+class NativeGalleryAlbum {
+  final String id;
+  final String name;
+  final int assetCount;
+  final String coverAssetId;
+
+  const NativeGalleryAlbum({
+    required this.id,
+    required this.name,
+    required this.assetCount,
+    required this.coverAssetId,
+  });
+}
+
+@HybridRecord()
+class NativeGalleryAsset {
+  final String id;
+  final NativeMediaKind kind;
+  final String fileName;
+  final String mimeType;
+  final int width;
+  final int height;
+  final int durationMs;
+  final int sizeBytes;
+  final int createdAtMs;
+
+  const NativeGalleryAsset({
+    required this.id,
+    required this.kind,
+    required this.fileName,
+    required this.mimeType,
+    required this.width,
+    required this.height,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.createdAtMs,
+  });
+}
+
 /// Flat capability record. Every native backend reports the truth about
 /// itself so the Dart layer never guesses from the platform name.
 @HybridRecord()
@@ -31,6 +80,11 @@ class NativeCapabilities {
   final bool supportsExif;
   final bool supportsExifWrite;
   final bool supportsSaveToGallery;
+  final bool supportsGallery;
+  final bool supportsAlbums;
+  final bool supportsGallerySave;
+  final bool supportsGalleryDelete;
+  final bool supportsLimitedAccess;
 
   const NativeCapabilities({
     required this.canPick,
@@ -46,6 +100,11 @@ class NativeCapabilities {
     required this.supportsExif,
     required this.supportsExifWrite,
     required this.supportsSaveToGallery,
+    required this.supportsGallery,
+    required this.supportsAlbums,
+    required this.supportsGallerySave,
+    required this.supportsGalleryDelete,
+    required this.supportsLimitedAccess,
   });
 }
 
@@ -309,4 +368,48 @@ abstract class NitroMediaPicker extends HybridObject {
   /// pipeline as a picked image. The original file is never modified.
   @nitroNativeAsync
   Future<PickedMedia> processFile(String path, NativePickerOptions options);
+
+  /// Current photo-library permission, optionally showing the system prompt.
+  @nitroNativeAsync
+  Future<NativeGalleryPermission> galleryPermission(bool request);
+
+  /// Albums in the photo library. The first album is the all-assets album with
+  /// an empty [NativeGalleryAlbum.id].
+  @nitroNativeAsync
+  Future<List<NativeGalleryAlbum>> galleryAlbums();
+
+  /// One newest-first page of photo-library assets.
+  @nitroNativeAsync
+  Future<List<NativeGalleryAsset>> galleryAssets(
+    String albumId,
+    int offset,
+    int limit,
+    bool allowImages,
+    bool allowVideos,
+  );
+
+  /// Small cached JPEG thumbnail for a gallery asset.
+  @nitroNativeAsync
+  Future<PickedMedia> galleryThumbnail(
+    String assetId,
+    int maxDimension,
+    double quality,
+  );
+
+  /// Loads a gallery asset's original into the cache and processes it.
+  @nitroNativeAsync
+  Future<PickedMedia> galleryFile(String assetId, NativePickerOptions options);
+
+  /// Saves encoded bytes into the photo library and returns the new asset id.
+  @nitroNativeAsync
+  Future<String> gallerySave(
+    Uint8List data,
+    String fileExtension,
+    String fileName,
+    String albumName,
+  );
+
+  /// Deletes gallery assets and returns the ids actually deleted.
+  @nitroNativeAsync
+  Future<List<String>> galleryDelete(List<String> assetIds);
 }

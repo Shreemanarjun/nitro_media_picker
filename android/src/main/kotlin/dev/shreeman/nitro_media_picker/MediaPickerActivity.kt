@@ -29,6 +29,7 @@ class MediaPickerActivity : Activity() {
     private var waitingPermission = false
     private var innerIntent: Intent? = null
     private var requireCameraPermission = false
+    private var galleryPermissions: Array<String>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,6 +40,25 @@ class MediaPickerActivity : Activity() {
         activeRequestCode = intent.getIntExtra(EXTRA_REQUEST_CODE, PickerCoordinator.REQ_PICK)
         innerIntent = IntentCompat.getParcelableExtra(intent, EXTRA_INNER_INTENT, Intent::class.java)
         requireCameraPermission = intent.getBooleanExtra(EXTRA_REQUIRE_CAMERA_PERMISSION, false)
+        galleryPermissions = intent.getStringArrayExtra(EXTRA_GALLERY_PERMISSIONS)
+        if (galleryPermissions != null) {
+            if (savedInstanceState != null) {
+                handled = true
+                PickerCoordinator.onGalleryPermissionResult(IntArray(0))
+                finish()
+                return
+            }
+            val permissions = galleryPermissions ?: emptyArray()
+            if (permissions.isEmpty()) {
+                handled = true
+                PickerCoordinator.onGalleryPermissionResult(IntArray(0))
+                finish()
+                return
+            }
+            waitingPermission = true
+            requestPermissions(permissions, PERMISSION_REQUEST_CODE)
+            return
+        }
         if (savedInstanceState != null) {
             started = savedInstanceState.getBoolean(STATE_STARTED, false)
             waitingPermission = savedInstanceState.getBoolean(STATE_WAITING_PERMISSION, false)
@@ -101,6 +121,13 @@ class MediaPickerActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != PERMISSION_REQUEST_CODE || handled) return
+        if (galleryPermissions != null) {
+            handled = true
+            waitingPermission = false
+            PickerCoordinator.onGalleryPermissionResult(grantResults)
+            finish()
+            return
+        }
         val granted =
             grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         if (granted) {
@@ -136,13 +163,24 @@ class MediaPickerActivity : Activity() {
         if (ref === this) current = null
         if (!handled && !isChangingConfigurations) {
             handled = true
-            PickerCoordinator.onHelperDestroyed(activeRequestCode)
+            if (galleryPermissions != null) {
+                PickerCoordinator.onGalleryPermissionResult(IntArray(0))
+            } else {
+                PickerCoordinator.onHelperDestroyed(activeRequestCode)
+            }
         }
         super.onDestroy()
     }
 
     private fun cancelRequest(): Boolean {
         if (handled) return false
+        if (galleryPermissions != null) {
+            handled = true
+            waitingPermission = false
+            PickerCoordinator.onGalleryPermissionResult(IntArray(0))
+            finish()
+            return true
+        }
         if (started) {
             return try {
                 finishActivity(activeRequestCode)
@@ -166,6 +204,8 @@ class MediaPickerActivity : Activity() {
         const val EXTRA_INNER_INTENT = "dev.shreeman.nitro_media_picker.INNER_INTENT"
         const val EXTRA_REQUIRE_CAMERA_PERMISSION =
             "dev.shreeman.nitro_media_picker.REQUIRE_CAMERA_PERMISSION"
+        const val EXTRA_GALLERY_PERMISSIONS =
+            "dev.shreeman.nitro_media_picker.GALLERY_PERMISSIONS"
         private const val PERMISSION_REQUEST_CODE = 0x4D53
         private const val STATE_STARTED = "started"
         private const val STATE_WAITING_PERMISSION = "waiting_permission"

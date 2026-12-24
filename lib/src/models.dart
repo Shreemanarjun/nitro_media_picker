@@ -106,6 +106,143 @@ final class ClipboardMediaSource extends MediaSource {
   const ClipboardMediaSource(this.bytes, this.fileExtension, {this.fileName});
 }
 
+/// Photo-library permission state for the custom gallery layer.
+enum GalleryPermission {
+  notDetermined,
+  denied,
+  restricted,
+  limited,
+  granted;
+
+  /// True when the app can read the library, either fully or the user-selected
+  /// subset ([limited]).
+  bool get canRead =>
+      this == GalleryPermission.granted || this == GalleryPermission.limited;
+
+  static GalleryPermission fromRaw(int raw) => switch (raw) {
+    1 => GalleryPermission.denied,
+    2 => GalleryPermission.restricted,
+    3 => GalleryPermission.limited,
+    4 => GalleryPermission.granted,
+    _ => GalleryPermission.notDetermined,
+  };
+}
+
+/// An album in the device photo library.
+class GalleryAlbum {
+  /// Album identifier, or `null` for the special all-assets album.
+  final String? id;
+
+  /// Display name, such as `Camera` or `All`.
+  final String name;
+
+  /// Number of image and video assets in this album.
+  final int assetCount;
+
+  /// Identifier of the newest asset, suitable for [galleryThumbnail].
+  final String? coverAssetId;
+
+  const GalleryAlbum({
+    this.id,
+    required this.name,
+    required this.assetCount,
+    this.coverAssetId,
+  });
+
+  /// True for the synthetic all-assets album.
+  bool get isAll => id == null || id!.isEmpty;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GalleryAlbum &&
+          other.id == id &&
+          other.name == name &&
+          other.assetCount == assetCount &&
+          other.coverAssetId == coverAssetId;
+
+  @override
+  int get hashCode => Object.hash(id, name, assetCount, coverAssetId);
+
+  @override
+  String toString() =>
+      'GalleryAlbum(${id ?? 'all'}, $name, $assetCount, cover: $coverAssetId)';
+}
+
+/// One photo or video asset in the device photo library.
+///
+/// Gallery assets are metadata handles only; call
+/// `galleryThumbnail` for a small cached image path or
+/// `galleryFile` to fetch and process the full original.
+class GalleryAsset {
+  /// Stable platform identifier, used by thumbnail, file and delete calls.
+  final String id;
+
+  final MediaKind kind;
+
+  /// Original file name when the platform exposes one.
+  final String fileName;
+
+  final String mimeType;
+  final int width;
+  final int height;
+
+  /// Duration for videos, in milliseconds. Zero for images.
+  final int durationMs;
+
+  /// File size in bytes, or `0` when the platform does not report it.
+  final int sizeBytes;
+
+  /// Creation timestamp when available.
+  final DateTime? createdAt;
+
+  const GalleryAsset({
+    required this.id,
+    required this.kind,
+    this.fileName = '',
+    this.mimeType = '',
+    this.width = 0,
+    this.height = 0,
+    this.durationMs = 0,
+    this.sizeBytes = 0,
+    this.createdAt,
+  });
+
+  bool get isVideo => kind == MediaKind.video;
+  Duration get duration => Duration(milliseconds: durationMs);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GalleryAsset &&
+          other.id == id &&
+          other.kind == kind &&
+          other.fileName == fileName &&
+          other.mimeType == mimeType &&
+          other.width == width &&
+          other.height == height &&
+          other.durationMs == durationMs &&
+          other.sizeBytes == sizeBytes &&
+          other.createdAt == createdAt;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    kind,
+    fileName,
+    mimeType,
+    width,
+    height,
+    durationMs,
+    sizeBytes,
+    createdAt,
+  );
+
+  @override
+  String toString() =>
+      'GalleryAsset($id, ${kind.name}, $fileName, ${width}x$height)';
+}
+
 /// How an image is fitted inside the requested [MediaProcessingOptions.maxWidth]
 /// and [MediaProcessingOptions.maxHeight] box.
 enum ImageFit {
@@ -579,6 +716,23 @@ class MediaPickerCapabilities {
   /// photo library.
   final bool supportsSaveToGallery;
 
+  /// The permission-gated gallery layer in `package:nitro_media_picker/gallery.dart`
+  /// can list and read photo-library assets.
+  final bool supportsGallery;
+
+  /// [galleryAlbums] returns real albums with counts and covers.
+  final bool supportsAlbums;
+
+  /// [gallerySave] can write into the photo library.
+  final bool supportsGallerySave;
+
+  /// [galleryDelete] can remove photo-library assets.
+  final bool supportsGalleryDelete;
+
+  /// The platform can report limited photo-library access and select a subset
+  /// of assets.
+  final bool supportsLimitedAccess;
+
   const MediaPickerCapabilities({
     required this.platform,
     required this.canPick,
@@ -594,6 +748,11 @@ class MediaPickerCapabilities {
     required this.supportsExif,
     required this.supportsExifWrite,
     required this.supportsSaveToGallery,
+    this.supportsGallery = false,
+    this.supportsAlbums = false,
+    this.supportsGallerySave = false,
+    this.supportsGalleryDelete = false,
+    this.supportsLimitedAccess = false,
   });
 
   /// Nothing works. Used by the test fake and by unsupported hosts.
@@ -631,7 +790,12 @@ class MediaPickerCapabilities {
           other.supportsPendingResult == supportsPendingResult &&
           other.supportsExif == supportsExif &&
           other.supportsExifWrite == supportsExifWrite &&
-          other.supportsSaveToGallery == supportsSaveToGallery;
+          other.supportsSaveToGallery == supportsSaveToGallery &&
+          other.supportsGallery == supportsGallery &&
+          other.supportsAlbums == supportsAlbums &&
+          other.supportsGallerySave == supportsGallerySave &&
+          other.supportsGalleryDelete == supportsGalleryDelete &&
+          other.supportsLimitedAccess == supportsLimitedAccess;
 
   @override
   int get hashCode => Object.hash(
@@ -649,6 +813,11 @@ class MediaPickerCapabilities {
     supportsExif,
     supportsExifWrite,
     supportsSaveToGallery,
+    supportsGallery,
+    supportsAlbums,
+    supportsGallerySave,
+    supportsGalleryDelete,
+    supportsLimitedAccess,
   );
 
   @override
@@ -663,7 +832,11 @@ class MediaPickerCapabilities {
       'supportsVideoTrimming: $supportsVideoTrimming, '
       'supportsPendingResult: $supportsPendingResult, '
       'supportsExif: $supportsExif, supportsExifWrite: $supportsExifWrite, '
-      'supportsSaveToGallery: $supportsSaveToGallery)';
+      'supportsSaveToGallery: $supportsSaveToGallery, '
+      'supportsGallery: $supportsGallery, supportsAlbums: $supportsAlbums, '
+      'supportsGallerySave: $supportsGallerySave, '
+      'supportsGalleryDelete: $supportsGalleryDelete, '
+      'supportsLimitedAccess: $supportsLimitedAccess)';
 }
 
 /// Typed EXIF and GPS metadata normalized across every platform.
@@ -1347,6 +1520,14 @@ abstract final class MediaPickerErrorCode {
   static const processingFailed = 'E_PROCESSING_FAILED';
   static const notImplemented = 'E_NOT_IMPLEMENTED';
   static const unknown = 'E_UNKNOWN';
+  static const galleryUnavailable = 'E_GALLERY_UNAVAILABLE';
+  static const galleryPermissionRequired = 'E_GALLERY_PERMISSION_REQUIRED';
+  static const galleryPermissionDenied = 'E_GALLERY_PERMISSION_DENIED';
+  static const galleryPermissionRestricted = 'E_GALLERY_PERMISSION_RESTRICTED';
+  static const galleryMissingPermission = 'E_GALLERY_MISSING_PERMISSION';
+  static const galleryAssetNotFound = 'E_GALLERY_ASSET_NOT_FOUND';
+  static const galleryAlbumNotFound = 'E_GALLERY_ALBUM_NOT_FOUND';
+  static const galleryOperationFailed = 'E_GALLERY_OPERATION_FAILED';
 }
 
 /// Cancels a pending `pick`/`capture` wait in Dart.
@@ -1502,6 +1683,7 @@ abstract final class MediaPickerErrorOperation {
   static const release = 'release';
   static const openHandle = 'openHandle';
   static const clipboard = 'clipboard';
+  static const gallery = 'gallery';
 }
 
 /// One file tracked in the package cache.

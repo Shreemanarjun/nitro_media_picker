@@ -125,6 +125,36 @@ abstract interface class PickedAssetStreamer {
   Stream<PickedAsset> get pickedAssets;
 }
 
+/// Optional capability for platforms that expose a permission-gated photo
+/// library for building a custom picker UI. Implemented by Android and iOS.
+abstract interface class GalleryPlatform {
+  Future<GalleryPermission> galleryPermission({bool request = false});
+  Future<List<GalleryAlbum>> galleryAlbums();
+  Future<List<GalleryAsset>> galleryAssets({
+    String? albumId,
+    required int offset,
+    required int limit,
+    required bool allowImages,
+    required bool allowVideos,
+  });
+  Future<PickedAsset> galleryThumbnail(
+    String assetId, {
+    required int maxDimension,
+    required double quality,
+  });
+  Future<PickedAsset> galleryFile(
+    String assetId,
+    MediaProcessingOptions options,
+  );
+  Future<String> gallerySave({
+    required Uint8List bytes,
+    required String fileExtension,
+    required String fileName,
+    String? albumName,
+  });
+  Future<List<String>> galleryDelete(List<String> assetIds);
+}
+
 /// Optional capability for reading a media source from the system clipboard.
 abstract interface class MediaClipboardReader {
   Future<MediaSource?> readClipboardMedia({String? fileName, MediaKind? kind});

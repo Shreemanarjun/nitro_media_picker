@@ -582,6 +582,39 @@ public:
         mmp::postString(dartPort, mmp::cacheDir().u8string());
     }
 
+    void galleryUnavailable(NitroError* err, int64_t dartPort) {
+        mmp::reportError(err, "E_GALLERY_UNAVAILABLE", "Photo library gallery access is not supported on Linux");
+        mmp::postNull(dartPort);
+    }
+
+    void galleryPermission(bool, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void galleryAlbums(NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void galleryAssets(const std::string&, int64_t, int64_t, bool, bool, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void galleryThumbnail(const std::string&, int64_t, double, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void galleryFile(const std::string&, NitroCppBuffer, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void gallerySave(const uint8_t*, size_t, const std::string&, const std::string&, const std::string&, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
+    void galleryDelete(NitroCppBuffer, NitroError* err, int64_t dartPort) override {
+        galleryUnavailable(err, dartPort);
+    }
+
     void processEncodedImage(const uint8_t* data, size_t dataLength, const std::string& fileExtension,
                              NitroCppBuffer optionsBuf, NitroError* err, int64_t dartPort) override {
         const NativePickerOptions options = NativePickerOptions::fromNative(optionsBuf);
