@@ -2,7 +2,7 @@ name: nitro_media_picker
 description: >-
   High-performance all-platform Flutter media picker: native system pickers and
   camera via Nitro FFI, with resizing, EXIF, video trimming and thumbnails.
-version: 1.0.1
+version: 1.1.0
 homepage: https://github.com/Shreemanarjun/nitro_media_picker
 repository: https://github.com/Shreemanarjun/nitro_media_picker
 issue_tracker: https://github.com/Shreemanarjun/nitro_media_picker/issues
@@ -26,19 +26,19 @@ platforms:
 
 environment:
   sdk: ^3.7.0
+  # Only gates the flutter.plugin block for Flutter tooling; pure-Dart hosts
+  # resolve the package without a Flutter SDK.
   flutter: '>=3.29.0'
 
+# Pure Dart: no Flutter SDK dependency, so the core runs under DartNative or
+# any Dart host. The Flutter example lives in example/.
 dependencies:
-  flutter:
-    sdk: flutter
   nitro: ^0.9.3
   web: ^1.1.0
 
 dev_dependencies:
   test: ^1.25.8
-  flutter_test:
-    sdk: flutter
-  flutter_lints: ^6.0.0
+  lints: ^6.0.0
   build_runner: ^2.4.0
   nitro_generator: ^0.9.3
 
@@ -50,10 +50,8 @@ flutter:
         package: dev.shreeman.nitro_media_picker
         ffiPlugin: true
       ios:
-        pluginClass: SwiftNitroMediaPickerPlugin
         ffiPlugin: true
       macos:
-        pluginClass: SwiftNitroMediaPickerPlugin
         ffiPlugin: true
       windows:
         ffiPlugin: true

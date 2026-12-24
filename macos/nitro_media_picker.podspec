@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'nitro_media_picker'
-  s.version          = '1.0.1'
+  s.version          = '1.1.0'
   s.summary          = 'High-performance all-platform media picker for Flutter.'
   s.description      = <<-DESC
 Native system media picker and camera capture for Flutter over Nitro FFI,
@@ -28,7 +28,6 @@ thumbnails.
   # see https://developer.apple.com/documentation/bundleresources/privacy_manifest_files
   # s.resource_bundles = {'nitro_media_picker_privacy' => ['nitro_media_picker/Sources/nitro_media_picker/PrivacyInfo.xcprivacy']}
 
-  s.dependency 'FlutterMacOS'
 
   s.platform = :osx, '10.15'
   s.pod_target_xcconfig = {

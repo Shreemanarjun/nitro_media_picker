@@ -11,7 +11,14 @@ import Combine
 /// which needs no photo-library permission. Capturing uses the system camera
 /// (UIImagePickerController). Files are copied into the app cache folder;
 /// image resizing/re-encoding happens off the main thread through ImageIO.
-public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @unchecked Sendable {
+@objc(NitroMediaPickerImpl)
+public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, NitroMediaPickerImplementationProvider, @unchecked Sendable {
+    /// The bridge finds this provider on first use, including hosts that
+    /// never call a Flutter plugin registrar.
+    public static func registerNitroMediaPickerImplementation() {
+        NitroMediaPickerRegistry.register(NitroMediaPickerImpl())
+    }
+
     private let busy = MPBusyLock()
     private var pickerDelegate: AnyObject?
     private var systemPickerDelegate: SystemPickerDelegate?

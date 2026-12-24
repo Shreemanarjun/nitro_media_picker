@@ -10,7 +10,14 @@ import Combine
 /// Picking uses NSOpenPanel (no special library permission; sandboxed apps
 /// need the user-selected read-only entitlement). Capturing uses
 /// AVFoundation (AVCaptureSession + AVCapturePhotoOutput / MovieFileOutput).
-public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, @unchecked Sendable {
+@objc(NitroMediaPickerImpl)
+public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, NitroMediaPickerImplementationProvider, @unchecked Sendable {
+    /// The bridge finds this provider on first use, including hosts that
+    /// never call a Flutter plugin registrar.
+    public static func registerNitroMediaPickerImplementation() {
+        NitroMediaPickerRegistry.register(NitroMediaPickerImpl())
+    }
+
     private let busy = MPBusyLock()
     private var activeCamera: MacCameraController?
     private let progressSubject = PassthroughSubject<NativeProgress, Never>()

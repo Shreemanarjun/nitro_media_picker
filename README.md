@@ -19,6 +19,7 @@
 - Progress stream and picker cancellation.
 - Android process-death recovery through `getPendingResult`.
 - Injectable `MediaPickerPlatform` and `FakeMediaPickerPlatform` for tests.
+- Flutter and DartNative hosts on Android and iOS. The core package has no Flutter SDK dependency.
 
 ## Install
 
@@ -26,10 +27,10 @@
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^1.0.1
+  nitro_media_picker: ^1.1.0
 ```
 
-Requires Flutter 3.29 or later, Dart 3.7 or later, and `nitro` ^0.9.3.
+Requires Dart 3.7 or later and `nitro` ^0.9.3. Flutter apps require Flutter 3.29 or later. DartNative apps resolve the pure-Dart core without the Flutter SDK.
 
 ## Quick start
 
@@ -247,6 +248,23 @@ No setup is required.
 - `saveAsset` starts a browser download.
 - `processUri` fetches the URL. Cross-origin URLs need CORS headers.
 - `processFile` throws `E_UNSUPPORTED_OPERATION` because browsers do not expose a file path.
+
+### DartNative
+
+The package core is pure Dart and runs in DartNative on Android and iOS. Add it to the DartNative app `pubspec.yaml`:
+
+```yaml
+dependencies:
+  dartnative: ^1.0.0
+  dartnative_ios: ^1.0.0
+  dartnative_android: ^1.0.0
+  nitro: ^0.9.3
+  nitro_media_picker: ^1.1.0
+```
+
+Run `dn pub get`. DartNative adds `NitroMediaPickerPlugin` to the generated Android plugin registrant. The Dart API needs no extra registrant call: import `package:nitro_media_picker/nitro_media_picker.dart` and use the quick-start code.
+
+On Android the plugin registers through `NitroMediaPickerPlugin`, tracks the foreground activity with `Application.ActivityLifecycleCallbacks`, and launches each picker or camera request from the transparent `MediaPickerActivity`. On iOS `NitroMediaPickerImpl` self-registers through `NitroMediaPickerRegistry`. The Android and iOS permission setup above applies unchanged. Web is not a DartNative target for this package.
 
 ### Permission errors
 
@@ -593,6 +611,8 @@ Call `emitProgress(event)` to push a `PickProgress` into `progress`.
 
 ### Architecture
 
+The package core has no Flutter SDK dependency. Flutter apps include the plugin through `flutter.plugin.platforms`, and DartNative apps include it through the generated native plugin registrant and the self-registering Apple implementations.
+
 Dart code splits the package into a facade, a platform contract, and two backend implementations:
 
 - `lib/src/media_picker.dart` contains `MediaPicker`, option validation, capability checks, and top-level functions.
@@ -685,10 +705,11 @@ These commands run the unit tests, browser tests, and native integration tests. 
 ```bash
 flutter analyze
 flutter test test/models_test.dart
+dart test test/models_test.dart
 cd example && flutter analyze && cd ..
 ```
 
-`test/models_test.dart` contains 43 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
+The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 43 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
 
 ### Browser tests
 

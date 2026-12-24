@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'nitro_media_picker'
-  s.version          = '1.0.1'
+  s.version          = '1.1.0'
   s.summary          = 'High-performance all-platform media picker for Flutter.'
   s.description      = <<-DESC
 Native system media picker and camera capture for Flutter over Nitro FFI,
@@ -21,7 +21,6 @@ thumbnails.
   # `../src/*` so that the C sources can be shared among all target platforms.
   s.source           = { :path => '.' }
   s.source_files = 'Classes/**/*'
-  s.dependency 'Flutter'
   s.platform = :ios, '13.0'
 
   # Flutter.framework does not contain a i386 slice.

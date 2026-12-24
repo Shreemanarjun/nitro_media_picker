@@ -1,3 +1,25 @@
+## 1.1.0
+
+### Added
+
+- DartNative support on Android and iOS. The package core is pure Dart and resolves without the Flutter SDK.
+- Self-registering Apple implementations. `NitroMediaPickerImpl` adopts `NitroMediaPickerImplementationProvider`, so Flutter and DartNative apps find it through `NitroMediaPickerRegistry` without a Flutter plugin class.
+- Host-agnostic Android picker flow. `NitroMediaPickerPlugin` implements only `FlutterPlugin`. `PickerCoordinator` tracks the foreground activity with `Application.ActivityLifecycleCallbacks`. A transparent `MediaPickerActivity` requests camera permission and launches picker or camera intents, forwards results, and keeps Android process-death recovery intact.
+
+### Changed
+
+- Removed the Flutter SDK dependency from `pubspec.yaml`. The core dev dependencies are `test` and `lints`; `test/models_test.dart` imports `package:test/test.dart`, so `dart test` works.
+- Removed `SwiftNitroMediaPickerPlugin` on iOS and macOS, removed the `Flutter` and `FlutterMacOS` pod dependencies, and removed the `FlutterFramework` SwiftPM dependency.
+- Removed the old `ios/FlutterFramework` and `macos/FlutterFramework` symlinks.
+
+### Verified
+
+- Flutter integration suite: 20 tests pass on macOS, the iOS simulator, and the Android emulator.
+- Android process-death recovery script passes.
+- Unit tests: 43 pass under both `flutter test` and `dart test`. Browser tests: 18 pass under `dart2js` and `dart2wasm`.
+- DartNative Android: `dn build apk --debug` succeeds, the picker opens through `MediaPickerActivity`, and back cancels it.
+- DartNative iOS: `dn build ios --debug --simulator` succeeds; `capabilities`, `processBytes`, and `pruneCache` run in the simulator app.
+
 ## 1.0.1
 
 Documentation fixes.

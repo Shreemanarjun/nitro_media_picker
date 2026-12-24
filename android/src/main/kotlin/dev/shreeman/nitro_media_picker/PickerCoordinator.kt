@@ -1,10 +1,11 @@
 package dev.shreeman.nitro_media_picker
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Bundle
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import nitro.nitro_media_picker_module.NitroMediaPickerJniBridge
 import nitro.nitro_media_picker_module.PickedMedia
 import org.json.JSONObject
 import java.io.File
@@ -46,7 +48,6 @@ internal fun extractUris(data: Intent?): List<Uri> {
 internal object PickerCoordinator {
     const val REQ_PICK = 0x4D50
     const val REQ_CAPTURE = 0x4D51
-    const val REQ_PERMISSION = 0x4D52
 
     private const val PREFS = "nitro_media_picker_state"
     private const val KEY_REQUEST = "pending_request"
@@ -57,30 +58,61 @@ internal object PickerCoordinator {
 
     private var appContext: Context? = null
     private var currentActivity: Activity? = null
+    private var lifecycleRegistered = false
     private var busy = false
     private var pendingPick: CancellableContinuation<ActivityResult>? = null
     private var pendingCapture: CancellableContinuation<ActivityResult>? = null
-    private var pendingPermission: CancellableContinuation<Boolean>? = null
     private var pendingResultWaiter: CancellableContinuation<List<PickedMedia>>? = null
 
+    private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityResumed(activity: Activity) {
+            if (activity is MediaPickerActivity) return
+            synchronized(lock) { currentActivity = activity }
+            try {
+                NitroMediaPickerJniBridge.onActivityAttached(activity)
+            } catch (_: Throwable) {
+            }
+        }
+
+        override fun onActivityDestroyed(activity: Activity) {
+            if (activity is MediaPickerActivity) return
+            val detached = synchronized(lock) {
+                if (currentActivity === activity) {
+                    currentActivity = null
+                    true
+                } else {
+                    false
+                }
+            }
+            if (detached) {
+                try {
+                    NitroMediaPickerJniBridge.onActivityDetached()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityStarted(activity: Activity) {}
+        override fun onActivityPaused(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+    }
+
     fun init(context: Context) {
-        synchronized(lock) { appContext = context.applicationContext }
+        val app = context.applicationContext
+        synchronized(lock) {
+            appContext = app
+            if (!lifecycleRegistered && app is Application) {
+                lifecycleRegistered = true
+                app.registerActivityLifecycleCallbacks(lifecycleCallbacks)
+            }
+        }
     }
 
     fun contextOrNull(): Context? = synchronized(lock) { appContext }
     fun requireContext(): Context = contextOrNull()
-        ?: throw IllegalStateException("E_SETUP_REQUIRED: nitro_media_picker is not attached to a Flutter engine")
-
-    fun attachActivity(activity: Activity) {
-        synchronized(lock) { currentActivity = activity }
-    }
-
-    fun detachActivity() {
-        synchronized(lock) { currentActivity = null }
-    }
-
-    fun requireActivity(): Activity = synchronized(lock) { currentActivity }
-        ?: throw IllegalStateException("E_NO_ACTIVITY: There is no visible Activity to open the picker from")
+        ?: throw IllegalStateException("E_SETUP_REQUIRED: nitro_media_picker is not attached to an application context")
 
     fun tryAcquire(): Boolean = synchronized(lock) {
         if (busy) return false
@@ -139,17 +171,23 @@ internal object PickerCoordinator {
 
     // MARK: - Launching
 
-    suspend fun launchPick(activity: Activity, intent: Intent, requestJson: String): ActivityResult =
-        launchForResult(activity, intent, REQ_PICK, requestJson)
+    suspend fun launchPick(context: Context, intent: Intent, requestJson: String): ActivityResult =
+        launchForResult(context, intent, REQ_PICK, requestJson, false)
 
-    suspend fun launchCapture(activity: Activity, intent: Intent, requestJson: String): ActivityResult =
-        launchForResult(activity, intent, REQ_CAPTURE, requestJson)
+    suspend fun launchCapture(
+        context: Context,
+        intent: Intent,
+        requestJson: String,
+        requireCameraPermission: Boolean,
+    ): ActivityResult =
+        launchForResult(context, intent, REQ_CAPTURE, requestJson, requireCameraPermission)
 
     private suspend fun launchForResult(
-        activity: Activity,
+        context: Context,
         intent: Intent,
         requestCode: Int,
         requestJson: String,
+        requireCameraPermission: Boolean,
     ): ActivityResult = withContext(Dispatchers.Main.immediate) {
         savePendingRequest(requestJson)
         suspendCancellableCoroutine { cont ->
@@ -166,19 +204,20 @@ internal object PickerCoordinator {
                 }
             }
             try {
-                activity.startActivityForResult(intent, requestCode)
-            } catch (e: Throwable) {
-                val wasPending = synchronized(lock) {
-                    if (requestCode == REQ_PICK) {
-                        val ours = pendingPick === cont
-                        if (ours) pendingPick = null
-                        ours
-                    } else {
-                        val ours = pendingCapture === cont
-                        if (ours) pendingCapture = null
-                        ours
-                    }
+                val launcher: Context = synchronized(lock) { currentActivity } ?: context
+                val helper = Intent(launcher, MediaPickerActivity::class.java)
+                    .putExtra(MediaPickerActivity.EXTRA_REQUEST_CODE, requestCode)
+                    .putExtra(MediaPickerActivity.EXTRA_INNER_INTENT, intent)
+                    .putExtra(
+                        MediaPickerActivity.EXTRA_REQUIRE_CAMERA_PERMISSION,
+                        requireCameraPermission,
+                    )
+                if (launcher !is Activity) {
+                    helper.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                launcher.startActivity(helper)
+            } catch (e: Throwable) {
+                val wasPending = takePending(requestCode) === cont
                 clearPendingRequest()
                 if (wasPending && cont.isActive) {
                     cont.resumeWithException(
@@ -189,10 +228,8 @@ internal object PickerCoordinator {
         }
     }
 
-    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQ_PICK && requestCode != REQ_CAPTURE) return false
-        val result = ActivityResult(resultCode, data)
-        val cont = synchronized(lock) {
+    private fun takePending(requestCode: Int): CancellableContinuation<ActivityResult>? =
+        synchronized(lock) {
             if (requestCode == REQ_PICK) {
                 val c = pendingPick
                 pendingPick = null
@@ -203,6 +240,31 @@ internal object PickerCoordinator {
                 c
             }
         }
+
+    /**
+     * A helper activity could not start the request (for example camera
+     * permission was denied). Clears the saved request and fails the waiting
+     * Dart call.
+     */
+    fun failPending(requestCode: Int, code: String, message: String) {
+        val cont = takePending(requestCode)
+        clearPendingRequest()
+        if (cont != null && cont.isActive) {
+            cont.resumeWithException(IllegalStateException("$code: $message"))
+        }
+    }
+
+    /** A helper activity ended without a result while the caller still waits. */
+    fun onHelperDestroyed(requestCode: Int) {
+        val cont = takePending(requestCode) ?: return
+        clearPendingRequest()
+        if (cont.isActive) cont.resume(ActivityResult(Activity.RESULT_CANCELED, null))
+    }
+
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode != REQ_PICK && requestCode != REQ_CAPTURE) return false
+        val result = ActivityResult(resultCode, data)
+        val cont = takePending(requestCode)
         if (cont != null && cont.isActive) {
             cont.resume(result)
         } else {
@@ -211,42 +273,6 @@ internal object PickerCoordinator {
             // for getPendingResult().
             handleRestartedResult(result)
         }
-        return true
-    }
-
-    suspend fun requestPermission(activity: Activity, permission: String): Boolean =
-        withContext(Dispatchers.Main.immediate) {
-            suspendCancellableCoroutine { cont ->
-                synchronized(lock) { pendingPermission = cont }
-                cont.invokeOnCancellation {
-                    synchronized(lock) { if (pendingPermission === cont) pendingPermission = null }
-                }
-                try {
-                    activity.requestPermissions(arrayOf(permission), REQ_PERMISSION)
-                } catch (e: Throwable) {
-                    val ours = synchronized(lock) {
-                        val o = pendingPermission === cont
-                        if (o) pendingPermission = null
-                        o
-                    }
-                    if (ours && cont.isActive) cont.resume(false)
-                }
-            }
-        }
-
-    fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<String>,
-        grantResults: IntArray,
-    ): Boolean {
-        if (requestCode != REQ_PERMISSION) return false
-        val cont = synchronized(lock) {
-            val c = pendingPermission
-            pendingPermission = null
-            c
-        }
-        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-        if (cont != null && cont.isActive) cont.resume(granted)
         return true
     }
 
@@ -298,34 +324,13 @@ internal object PickerCoordinator {
         }
     }
 
+    /** Asks the active helper activity to close the system picker/camera. */
+    fun cancelActivePicker(): Boolean = MediaPickerActivity.cancelActive()
+
     /**
      * Non-blocking check used by getPendingResult() to tell "no pending pick"
      * apart from "a pick was canceled" (both have no media).
      */
-    /**
-     * Asks the system picker/camera activity to close. Best effort: external
-     * activities may ignore it. Returns true when a pick/capture was waiting.
-     */
-    fun cancelActivePicker(): Boolean {
-        val activity: Activity
-        val requestCode: Int
-        synchronized(lock) {
-            activity = currentActivity ?: return false
-            requestCode = when {
-                pendingPick != null -> REQ_PICK
-                pendingCapture != null -> REQ_CAPTURE
-                else -> return false
-            }
-        }
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            try {
-                activity.finishActivity(requestCode)
-            } catch (_: Exception) {
-            }
-        }
-        return true
-    }
-
     fun hasPendingRequest(): Boolean {
         synchronized(lock) { if (pendingResultWaiter != null) return true }
         if (readPendingRequest() != null) return true

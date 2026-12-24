@@ -20,6 +20,15 @@
     </intent>
   </queries>
   <application>
+    <!-- Transparent host for one system picker or camera request. Works under
+         Flutter and DartNative without relying on the host Activity's
+         ActivityAware callbacks. -->
+    <activity
+      android:name=".MediaPickerActivity"
+      android:exported="false"
+      android:excludeFromRecents="true"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar"
+      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|uiMode" />
     <provider
       android:name="androidx.core.content.FileProvider"
       android:authorities="${applicationId}.nitro_media_picker.fileprovider"

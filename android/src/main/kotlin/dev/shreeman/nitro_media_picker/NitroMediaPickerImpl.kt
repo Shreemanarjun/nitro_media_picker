@@ -82,13 +82,12 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         if (!PickerCoordinator.tryAcquire()) throw busyError()
         emitProgress(0)
         try {
-            val activity = PickerCoordinator.requireActivity()
             val intent = buildPickIntent(context, options)
             val request = JSONObject()
                 .put("type", "pick")
                 .put("options", MediaProcessor.optionsToJson(options))
                 .toString()
-            val result = PickerCoordinator.launchPick(activity, intent, request)
+            val result = PickerCoordinator.launchPick(context, intent, request)
             if (result.resultCode != Activity.RESULT_OK) {
                 emitProgress(3)
                 return emptyList()
@@ -118,9 +117,6 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         if (!PickerCoordinator.tryAcquire()) throw busyError()
         emitProgress(0)
         try {
-            val activity = PickerCoordinator.requireActivity()
-            ensureCameraPermissionIfDeclared(context, activity)
-
             val isVideo = options.kind == NativeMediaKind.VIDEO
             val ext = if (isVideo) "mp4" else "jpg"
             val outFile = MediaProcessor.uniqueFile(context, ext)
@@ -148,7 +144,12 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 .put("options", MediaProcessor.optionsToJson(pickOptions))
                 .toString()
             try {
-                val result = PickerCoordinator.launchCapture(activity, intent, request)
+                val result = PickerCoordinator.launchCapture(
+                    context,
+                    intent,
+                    request,
+                    declaresCameraPermission(context),
+                )
                 if (result.resultCode != Activity.RESULT_OK) {
                     outFile.delete()
                     emitProgress(3)
@@ -302,19 +303,11 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
         return intent
     }
 
-    private suspend fun ensureCameraPermissionIfDeclared(context: Context, activity: Activity) {
-        val declared = try {
-            val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
-            info.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
-        } catch (_: Exception) {
-            false
-        }
-        if (!declared) return
-        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) return
-        val granted = PickerCoordinator.requestPermission(activity, Manifest.permission.CAMERA)
-        if (!granted) {
-            throw IllegalStateException("E_PERMISSION_DENIED: Camera access was denied")
-        }
+    private fun declaresCameraPermission(context: Context): Boolean = try {
+        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+        info.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+    } catch (_: Exception) {
+        false
     }
 
     private fun busyError(): IllegalStateException =
