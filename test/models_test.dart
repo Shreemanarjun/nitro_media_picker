@@ -607,6 +607,40 @@ void main() {
       await expectLater(asset.readRange(4, 2), invalidOptions());
     });
 
+    test('pipeTo streams chunks into a sink', () async {
+      final asset = PickedAsset(
+        uri: 'blob:sink',
+        kind: MediaKind.image,
+        mimeType: 'image/png',
+        width: 1,
+        height: 1,
+        fileSize: 5,
+        fileName: 'sink.png',
+        openRead:
+            ({int? start, int? end, required int chunkSize}) =>
+                Stream.fromIterable(
+                  [
+                    Uint8List.fromList([1, 2]),
+                    Uint8List.fromList([3, 4, 5]),
+                  ].map(
+                    (c) => Uint8List.sublistView(
+                      c,
+                      (start ?? 0).clamp(0, c.length),
+                      (end ?? c.length).clamp(0, c.length),
+                    ),
+                  ),
+                ),
+      );
+      final controller = StreamController<List<int>>();
+      final received = <int>[];
+      final done = Completer<void>();
+      controller.stream.listen(received.addAll, onDone: done.complete);
+      await asset.pipeTo(controller.sink);
+      await controller.close();
+      await done.future;
+      expect(received, [1, 2, 3, 4, 5]);
+    });
+
     test('asset equality, duration and optional metadata', () {
       final video = PickedAsset(
         path: '/tmp/v.mp4',
@@ -1454,6 +1488,101 @@ void main() {
       expect(await picker.cancelActivePicker(), isFalse);
     });
 
+    test('importMedia dispatches path, uri and bytes sources', () async {
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _allCaps,
+        processedAsset: FakeMediaPickerPlatform.fakeAsset(fileName: 'out.png'),
+      );
+      final picker = MediaPicker(platform: fake);
+      final pathAsset = await picker.importMedia(
+        const PathMediaSource('/tmp/in.png'),
+      );
+      expect(pathAsset.fileName, 'out.png');
+      expect(fake.lastProcessFile, '/tmp/in.png');
+
+      final uriAsset = await picker.importMedia(
+        const UriMediaSource('file:///tmp/in.png'),
+      );
+      expect(uriAsset.fileName, 'out.png');
+      expect(fake.lastProcessUri, 'file:///tmp/in.png');
+
+      final bytes = Uint8List.fromList([1, 2, 3]);
+      final bytesAsset = await picker.importMedia(
+        BytesMediaSource(bytes, 'png'),
+        const MediaProcessingOptions(maxWidth: 32),
+      );
+      expect(bytesAsset.fileName, 'out.png');
+      expect(fake.lastProcessedBytes, bytes);
+      expect(fake.lastProcessedExtension, 'png');
+      expect(fake.lastProcessingOptions!.maxWidth, 32);
+
+      fake.capabilitiesValue = _caps(supportsHeicOutput: false);
+      await picker.refreshCapabilities();
+      await expectLater(
+        picker.importMedia(
+          BytesMediaSource(bytes, 'png'),
+          const MediaProcessingOptions(format: OutputFormat.heic),
+        ),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedFormat,
+          ),
+        ),
+      );
+      await expectLater(
+        picker.importMedia(const _UnknownMediaSource()),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+    });
+
+    test('pickStream emits started, progress, assets and finished', () async {
+      final fake = _ProgressPickPlatform(
+        PickResult.picked([_asset('one.jpg'), _asset('two.jpg')]),
+      );
+      final picker = MediaPicker(platform: fake);
+      final events = await picker.pickStream().toList();
+      expect(events.first, isA<PickStarted>());
+      expect(events.last, isA<PickFinished>());
+      final progress = events.whereType<PickProgressEvent>().toList();
+      expect(progress.map((e) => e.progress.stage), [
+        PickStage.opening,
+        PickStage.processing,
+        PickStage.processing,
+        PickStage.completed,
+      ]);
+      final assets = events.whereType<PickAssetEvent>().toList();
+      expect(assets.map((e) => e.asset.fileName), ['one.jpg', 'two.jpg']);
+      expect(assets.map((e) => e.index), [0, 1]);
+      expect(assets.every((e) => e.total == 2), isTrue);
+      expect((events.last as PickFinished).result.assets.length, 2);
+    });
+
+    test('pickStream emits canceled on token cancellation', () async {
+      final fake = _ControlledPickPlatform();
+      final picker = MediaPicker(platform: fake);
+      final token = PickCancelToken();
+      final events = <PickEvent>[];
+      final done = Completer<void>();
+      final sub = picker
+          .pickStream(cancelToken: token)
+          .listen(events.add, onDone: done.complete);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      token.cancel();
+      await done.future.timeout(const Duration(seconds: 5));
+      await sub.cancel();
+      expect(events.whereType<PickStarted>(), hasLength(1));
+      expect(events.whereType<PickCanceled>(), hasLength(1));
+      expect(events.whereType<PickFinished>(), isEmpty);
+    });
+
     test('top-level functions route through the default instance', () async {
       final fake = FakeMediaPickerPlatform(
         capabilitiesValue: _allCaps,
@@ -1509,5 +1638,34 @@ class _ControlledPickPlatform extends FakeMediaPickerPlatform {
     lastPickOptions = options;
     pickCompleter = Completer<PickResult>();
     return pickCompleter!.future;
+  }
+}
+
+final class _UnknownMediaSource extends MediaSource {
+  const _UnknownMediaSource();
+}
+
+class _ProgressPickPlatform extends FakeMediaPickerPlatform {
+  _ProgressPickPlatform(PickResult result)
+    : super(capabilitiesValue: _allCaps, pickResult: result);
+
+  @override
+  Future<PickResult> pickMedia(PickMediaOptions options) async {
+    lastPickOptions = options;
+    emitProgress(const PickProgress(stage: PickStage.opening));
+    await Future<void>.delayed(Duration.zero);
+    emitProgress(
+      const PickProgress(stage: PickStage.processing, completed: 1, total: 2),
+    );
+    await Future<void>.delayed(Duration.zero);
+    emitProgress(
+      const PickProgress(stage: PickStage.processing, completed: 2, total: 2),
+    );
+    await Future<void>.delayed(Duration.zero);
+    emitProgress(
+      const PickProgress(stage: PickStage.completed, completed: 2, total: 2),
+    );
+    await Future<void>.delayed(Duration.zero);
+    return pickResult;
   }
 }

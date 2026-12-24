@@ -16,3 +16,25 @@ extension PickedAssetWeb on PickedAsset {
   /// `null` when the asset was re-encoded or came from `processUri`.
   web.File? get file => webFile as web.File?;
 }
+
+/// A browser [web.File] from a custom file input, drag and drop, or paste.
+///
+/// Pass it to [MediaPicker.importMedia] on Web, or use
+/// `MediaPicker.processWebFile`. The file is processed without first reading
+/// all of its bytes into Dart, and a passthrough result keeps the original
+/// `web.File` available through `PickedAsset.file`.
+final class WebFileMediaSource extends MediaSource {
+  final web.File file;
+  WebFileMediaSource(this.file);
+}
+
+/// A browser [web.Blob] such as a recorded clip or in-memory selection.
+///
+/// [fileName] supplies the extension when the blob has no useful MIME type;
+/// [kind] optionally overrides image versus video detection.
+final class WebBlobMediaSource extends MediaSource {
+  final web.Blob blob;
+  final String? fileName;
+  final MediaKind? kind;
+  WebBlobMediaSource(this.blob, {this.fileName, this.kind});
+}

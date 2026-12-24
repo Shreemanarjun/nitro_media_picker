@@ -10,7 +10,8 @@ import 'dart:typed_data';
 
 import 'package:nitro_media_picker/nitro_media_picker.dart';
 import 'package:nitro_media_picker/src/backend_web.dart';
-import 'package:nitro_media_picker/web.dart' show PickedAssetWeb;
+import 'package:nitro_media_picker/web.dart'
+    show PickedAssetWeb, WebBlobMediaSource, WebFileMediaSource, WebMediaPicker;
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;
 
@@ -463,6 +464,60 @@ void main() {
     expect(resized.webFile, isNull);
     expect(resized.blob!.size, resized.fileSize);
   });
+
+  test(
+    'Web File and Blob sources feed the pipeline without byte copies',
+    () async {
+      final png = await _encodeCanvas(96, 48, 'image/png');
+      final file = web.File(
+        [png.toJS].toJS,
+        'custom-input.png',
+        web.FilePropertyBag(type: 'image/png'),
+      );
+      final picker = MediaPicker(platform: platform);
+
+      final fromFile = await picker.processWebFile(file);
+      expect(fromFile.mimeType, 'image/png');
+      expect(fromFile.blob, isA<web.Blob>());
+      expect(fromFile.file, isA<web.File>());
+      expect(fromFile.file!.name, 'custom-input.png');
+      expect(await fromFile.readBytes(), png);
+      expect(fromFile.blob!.size, png.length);
+
+      final imported = await picker.importMedia(WebFileMediaSource(file));
+      expect(imported.file!.name, 'custom-input.png');
+      expect(imported.file!.size, png.length);
+
+      final blob = web.Blob(
+        [png.toJS].toJS,
+        web.BlobPropertyBag(type: 'image/png'),
+      );
+      final fromBlob = await picker.processWebBlob(
+        blob,
+        fileName: 'recorded.png',
+        kind: MediaKind.image,
+      );
+      expect(fromBlob.fileName, 'recorded.png');
+      expect(fromBlob.file, isNull);
+      expect(fromBlob.blob, isA<web.Blob>());
+      expect(await fromBlob.readBytes(), png);
+
+      final fromBlobImported = await picker.importMedia(
+        WebBlobMediaSource(blob, fileName: 'pasted.png'),
+      );
+      expect(fromBlobImported.fileName, 'pasted.png');
+      expect(fromBlobImported.file, isNull);
+
+      final encoded = await picker.processWebFile(
+        file,
+        const MediaProcessingOptions(format: OutputFormat.jpeg),
+      );
+      expect(encoded.mimeType, 'image/jpeg');
+      expect(encoded.file, isNull);
+      expect(encoded.blob, isA<web.Blob>());
+      expect(encoded.blob!.type, 'image/jpeg');
+    },
+  );
 
   test('pruneCache enforces maxAge and maxBytes on tracked blobs', () async {
     await platform.clearCache();

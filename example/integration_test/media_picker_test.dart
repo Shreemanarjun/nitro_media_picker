@@ -266,6 +266,36 @@ void main() {
     expect(await asset.openRead(start: expected.length).toList(), isEmpty);
   });
 
+  testWidgets('importMedia handles bytes, path and uri sources', (
+    tester,
+  ) async {
+    final png = await makePng(64, 32);
+    final bytesAsset = await importMedia(BytesMediaSource(png, 'png'));
+    expect(bytesAsset.mimeType, 'image/png');
+    expect(bytesAsset.width, 64);
+    expect(bytesAsset.height, 32);
+    expect(await bytesAsset.readBytes(), png);
+
+    final path = bytesAsset.path!;
+    final pathAsset = await importMedia(PathMediaSource(path));
+    expect(pathAsset.mimeType, 'image/png');
+    expect(await pathAsset.readBytes(), png);
+
+    final uriAsset = await importMedia(
+      UriMediaSource(Uri.file(path).toString()),
+    );
+    expect(uriAsset.mimeType, 'image/png');
+    expect(await uriAsset.readBytes(), png);
+
+    final resized = await importMedia(
+      BytesMediaSource(png, 'png'),
+      const MediaProcessingOptions(maxWidth: 32, format: OutputFormat.jpeg),
+    );
+    expect(resized.mimeType, 'image/jpeg');
+    expect(resized.width, 32);
+    expect(resized.height, 16);
+  });
+
   testWidgets('original format with no size limit copies bytes untouched', (
     tester,
   ) async {

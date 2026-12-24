@@ -288,6 +288,105 @@ class MediaPicker {
     return _platform.processBytes(data, fileExtension, validated);
   }
 
+  /// Imports media from [source] through the same processing pipeline.
+  ///
+  /// [PathMediaSource] uses [processFile] on native platforms.
+  /// [UriMediaSource] uses [processUri] on every platform. [BytesMediaSource]
+  /// uses [processBytes] on every platform. Web accepts
+  /// `WebFileMediaSource` and `WebBlobMediaSource` from
+  /// `package:nitro_media_picker/web.dart` without loading the file bytes into
+  /// Dart first. Unknown source types throw `E_UNSUPPORTED_OPERATION` when the
+  /// active platform does not implement [MediaSourceProcessor].
+  Future<PickedAsset> importMedia(
+    MediaSource source, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) async {
+    final validated = validateProcessingOptions(options);
+    final caps = await capabilities;
+    _requireFormat(caps, validated.format);
+    _requireVideoTrimming(caps, validated);
+    if (source is PathMediaSource) {
+      return _platform.processFile(source.path, validated);
+    }
+    if (source is UriMediaSource) {
+      return _platform.processUri(source.uri, validated);
+    }
+    if (source is BytesMediaSource) {
+      return _platform.processBytes(
+        source.bytes,
+        source.fileExtension,
+        validated,
+      );
+    }
+    final platform = _platform;
+    if (platform is MediaSourceProcessor) {
+      final processor = platform as MediaSourceProcessor;
+      return processor.processMediaSource(source, validated);
+    }
+    throw MediaPickerException(
+      MediaPickerErrorCode.unsupportedOperation,
+      'This media source is not supported on ${caps.platform}',
+    );
+  }
+
+  /// Opens the picker and emits typed [PickEvent]s until the operation ends.
+  ///
+  /// The stream emits [PickStarted], forwards platform progress as
+  /// [PickProgressEvent], emits one [PickAssetEvent] per picked asset in order,
+  /// then [PickFinished]. Cancellation through [cancelToken] or canceling the
+  /// stream subscription emits [PickCanceled] and asks the platform to dismiss
+  /// the picker. Errors emit [PickFailed] and close the stream.
+  Stream<PickEvent> pickStream({
+    PickMediaOptions options = const PickMediaOptions(),
+    PickCancelToken? cancelToken,
+  }) {
+    final effectiveToken = cancelToken ?? PickCancelToken();
+    late final StreamController<PickEvent> controller;
+    StreamSubscription<PickProgress>? progressSub;
+    var finished = false;
+    void emit(PickEvent event) {
+      if (!controller.isClosed) controller.add(event);
+    }
+
+    Future<void> run() async {
+      try {
+        emit(PickStarted(options));
+        progressSub = progress.listen((p) => emit(PickProgressEvent(p)));
+        final result = await pickWithCancel(options, effectiveToken);
+        if (result.canceled) {
+          emit(PickFinished(result));
+          return;
+        }
+        final total = result.assets.length;
+        for (var i = 0; i < total; i++) {
+          emit(PickAssetEvent(result.assets[i], i, total));
+        }
+        emit(PickFinished(result));
+      } on MediaPickerException catch (e, st) {
+        if (e.code == MediaPickerErrorCode.canceled) {
+          emit(const PickCanceled());
+        } else {
+          emit(PickFailed(e, st));
+        }
+      } catch (e, st) {
+        emit(PickFailed(e, st));
+      } finally {
+        finished = true;
+        await progressSub?.cancel();
+        await controller.close();
+      }
+    }
+
+    controller = StreamController<PickEvent>(
+      onListen: () => unawaited(run()),
+      onCancel: () async {
+        if (!finished) effectiveToken.cancel();
+        await progressSub?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
   /// Generates a JPEG thumbnail for [asset] with at most [maxDimension] pixels
   /// on its longest side.
   ///
@@ -454,6 +553,13 @@ Future<PickResult> pickMediaWithCancel(
   PickCancelToken cancelToken,
 ) => MediaPicker.instance.pickWithCancel(options, cancelToken);
 
+/// Opens the picker and emits typed [PickEvent]s. See [MediaPicker.pickStream].
+Stream<PickEvent> pickMediaStream({
+  PickMediaOptions options = const PickMediaOptions(),
+  PickCancelToken? cancelToken,
+}) =>
+    MediaPicker.instance.pickStream(options: options, cancelToken: cancelToken);
+
 /// Opens the camera UI for one photo or video. See [MediaPicker.capture].
 Future<PickResult> captureMedia([
   CaptureMediaOptions options = const CaptureMediaOptions(),
@@ -516,6 +622,12 @@ Future<PickedAsset> processBytes(
   String fileExtension, [
   MediaProcessingOptions options = MediaProcessingOptions.none,
 ]) => MediaPicker.instance.processBytes(data, fileExtension, options);
+
+/// Imports media from a [MediaSource]. See [MediaPicker.importMedia].
+Future<PickedAsset> importMedia(
+  MediaSource source, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.importMedia(source, options);
 
 /// Generates a JPEG thumbnail. See [MediaPicker.generateThumbnail].
 Future<Uint8List> generateThumbnail(

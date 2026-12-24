@@ -19,6 +19,7 @@
 - Progress stream and picker cancellation.
 - Android process-death recovery through `getPendingResult`.
 - Injectable `MediaPickerPlatform` and `FakeMediaPickerPlatform` for tests.
+- Chunked `openRead` and `readRange` reads plus typed `pickStream` events and `MediaSource` imports on every platform.
 - Flutter and DartNative hosts on Android and iOS. The core package has no Flutter SDK dependency.
 
 ## Install
@@ -137,6 +138,7 @@ Web details:
 
 - `PickedAsset.path` is `null`. `PickedAsset.uri` is a `blob:` URL created by this package.
 - `PickedAsset.openRead()` slices the browser `Blob` one chunk at a time, and `readRange()` returns only the requested bytes. `readBytes()` still materializes the whole file, so use the chunked methods for large media. Import `package:nitro_media_picker/web.dart` to access the typed `web.Blob` (`asset.blob`) or original `web.File` (`asset.file`) directly.
+- `package:nitro_media_picker/web.dart` also adds `processWebFile(web.File, [options])`, `processWebBlob(web.Blob, {fileName, kind, options})`, and `WebFileMediaSource` / `WebBlobMediaSource` for `importMedia`. Use these with a custom input, drag and drop, paste, or a recorded `Blob` without converting to bytes first.
 - A passthrough pick keeps the original browser `File`; resized or re-encoded images expose the encoded `Blob` as `asset.blob` with `asset.file == null`. Commented `includeExif` reads at most a 256 KiB prefix for the JPEG EXIF subset.
 - `clearCache`, `pruneCache`, and `deleteAsset` revoke tracked blob URLs.
 - `saveAsset` starts a browser download named after `PickedAsset.fileName`.
@@ -289,6 +291,7 @@ final custom = MediaPicker(platform: MyPlatform());
 | --- | --- | --- |
 | `pickMedia([options])` | `pick` | Opens the system picker. Resolves with `PickResult.canceled()` when the user dismisses it. |
 | `pickMediaWithCancel(options, token)` | `pickWithCancel` | Like `pickMedia`, but a `PickCancelToken` can cancel the Dart wait. |
+| `pickMediaStream({options, cancelToken})` | `pickStream` | Opens the picker and emits typed `PickEvent`s: started, progress, asset, finished, canceled, or failed. |
 | `captureMedia([options])` | `capture` | Opens the camera UI for one photo or video. |
 | `captureMediaWithCancel(options, token)` | `captureWithCancel` | Like `captureMedia`, but a `PickCancelToken` can cancel the Dart wait. |
 | `getPendingResult({timeout})` | `getPendingResult` | Recovers an Android pick or capture after process death. Returns `null` on other platforms. |
@@ -301,6 +304,7 @@ final custom = MediaPicker(platform: MyPlatform());
 | `processFile(path, [options])` | `processFile` | Runs a copy of an image or video file through the processing pipeline. Native only. |
 | `processUri(uri, [options])` | `processUri` | Runs a URI through the processing pipeline. Native accepts `file://` URIs and paths. Web fetches the URL. |
 | `processBytes(data, fileExtension, [options])` | `processBytes` | Runs encoded image bytes through the processing pipeline. |
+| `importMedia(source, [options])` | `importMedia` | Runs a `MediaSource` through the processing pipeline across platforms. |
 | `generateThumbnail(asset, {maxDimension, at, quality})` | `generateThumbnail` | Returns JPEG thumbnail bytes for an image or video asset. |
 | `progress` | `progress` | Returns the `Stream<PickProgress>` for the current or last operation. |
 | `mediaPickerCapabilities` | `capabilities` | Returns the cached or queried `MediaPickerCapabilities`. |
@@ -399,6 +403,7 @@ A pre-canceled token fails before the picker opens. When a wait is canceled whil
 - `readBytes()`: reads the cache file on native platforms or reads the stored blob bytes on Web. Returns `Future<Uint8List>`. This loads the whole asset into memory.
 - `openRead({int? start, int? end, int chunkSize = PickedAsset.defaultChunkSize})`: streams the asset in `Uint8List` chunks of at most `chunkSize` bytes. `start` is inclusive, `end` is exclusive, and both default to the full file. Native platforms read the cache file incrementally; Web slices the browser `Blob` incrementally without loading the whole file into Dart memory. Invalid ranges or a non-positive `chunkSize` throw `MediaPickerException` with `E_INVALID_OPTIONS`.
 - `readRange(int start, [int? end])`: reads only the requested byte range into a `Uint8List`, using the same streaming primitives. Returns an empty list for an empty range.
+- `pipeTo(StreamSink<List<int>> sink)`: streams the asset chunks into an existing sink without loading the whole file into memory. The sink is not closed.
 - On Web only, `import 'package:nitro_media_picker/web.dart'` adds `asset.blob` (`web.Blob?`) and `asset.file` (`web.File?`, present when the original picked file is returned untouched) for custom chunking or DOM integration.
 
 #### ExifMetadata
@@ -506,6 +511,35 @@ Future<PickedAsset> processUri(
 ```
 
 Native platforms accept `file://` URIs and bare paths. Other URI schemes throw `E_UNSUPPORTED_OPERATION`. Web fetches the URL with `fetch`, so blob URLs and HTTP or HTTPS URLs with CORS headers work. A failed fetch throws `E_PROCESSING_FAILED`.
+
+#### importMedia and MediaSource
+
+```dart
+Future<PickedAsset> importMedia(
+  MediaSource source, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]);
+```
+
+`MediaSource` covers every platform with one sealed hierarchy:
+
+- `PathMediaSource(String path)`: local filesystem path on native platforms; Web throws `E_UNSUPPORTED_OPERATION`.
+- `UriMediaSource(String uri)`: `file://` URIs and bare paths on native platforms; blob, HTTP, and HTTPS URLs on Web.
+- `BytesMediaSource(Uint8List bytes, String fileExtension)`: in-memory encoded image bytes on every platform.
+- `WebFileMediaSource(web.File file)` and `WebBlobMediaSource(web.Blob blob, {String? fileName, MediaKind? kind})`: Web-only browser objects from `package:nitro_media_picker/web.dart`. They pass the original `File` or `Blob` into the pipeline without reading all bytes into Dart first.
+
+Unknown `MediaSource` subclasses throw `E_UNSUPPORTED_OPERATION` unless the active platform opts into `MediaSourceProcessor`.
+
+#### pickStream
+
+```dart
+Stream<PickEvent> pickStream({
+  PickMediaOptions options = const PickMediaOptions(),
+  PickCancelToken? cancelToken,
+});
+```
+
+Emits `PickStarted`, zero or more `PickProgressEvent`s from platform progress, one `PickAssetEvent` per asset in result order, then `PickFinished`. Cancellation via `cancelToken` or canceling the stream subscription emits `PickCanceled`. Errors emit `PickFailed` and close the stream.
 
 #### generateThumbnail
 
@@ -714,7 +748,7 @@ dart test test/models_test.dart
 cd example && flutter analyze && cd ..
 ```
 
-The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 46 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, chunked `openRead` and `readRange` behavior, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
+The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 50 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, chunked `openRead`, `readRange`, `pipeTo`, `importMedia` sources, `pickStream` events and cancellation, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
 
 ### Browser tests
 
@@ -725,7 +759,7 @@ dart test -p chrome test/web_backend_test.dart
 dart test -p chrome -c dart2wasm test/web_backend_test.dart
 ```
 
-The browser suite contains 20 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processUri`, blob URL cache tracking, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
+The browser suite contains 21 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processWebFile`, `processWebBlob`, `WebFileMediaSource`, `WebBlobMediaSource`, `processUri`, blob URL cache tracking, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
 
 ### Native integration tests
 
@@ -738,7 +772,7 @@ flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
 flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
-List simulators and Android devices with `flutter devices`. The suite has 21 tests and covers resizing, passthrough copies, HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, chunked `openRead` and `readRange`, `generateThumbnail`, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
+List simulators and Android devices with `flutter devices`. The suite has 22 tests and covers resizing, passthrough copies, HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `importMedia` for bytes, path, and URI sources, chunked `openRead` and `readRange`, `generateThumbnail`, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
 
 The Android run also processes `example/assets/large_6000x5000.jpg`, a 30 MP image. It checks that the 96 MB decoded-bitmap budget produces a 3000 by 2500 result. Other platforms skip that test.
 

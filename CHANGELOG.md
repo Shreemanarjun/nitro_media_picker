@@ -2,10 +2,14 @@
 
 ### Added
 
+- `MediaSource` and `MediaPicker.importMedia` for path, URI, bytes, and browser `File` or `Blob` inputs across all platforms. Web adds `processWebFile`, `processWebBlob`, `WebFileMediaSource`, and `WebBlobMediaSource` through `package:nitro_media_picker/web.dart`.
+- `MediaPicker.pickStream` with typed `PickEvent`s (`PickStarted`, `PickProgressEvent`, `PickAssetEvent`, `PickFinished`, `PickCanceled`, `PickFailed`) and cancellation.
+- `PickedAsset.pipeTo(StreamSink<List<int>>)` for streaming chunks into a sink.
 - `PickedAsset.openRead({start, end, chunkSize})` and `readRange(start, [end])` for bounded, chunked reads on every platform. Native platforms stream from the cache file; Web slices the browser `Blob` one chunk at a time instead of materializing the full file in Dart memory.
 - `package:nitro_media_picker/web.dart` with typed `web.Blob` (`asset.blob`) and `web.File` (`asset.file`) access for custom Web chunking and DOM integration.
 - Web EXIF probing is bounded to a 256 KiB prefix so `includeExif` does not read a large JPEG fully into memory.
 - Upgraded `nitro` and `nitro_generator` to 1.0.0 with regenerated bridges.
+
 
 ## 1.1.0
 

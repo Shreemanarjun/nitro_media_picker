@@ -83,3 +83,12 @@ abstract interface class MediaPickerPlatform {
     required int timeMs,
   });
 }
+
+/// Optional capability for platforms that accept extra [MediaSource] types
+/// beyond [PathMediaSource], [UriMediaSource], and [BytesMediaSource].
+abstract interface class MediaSourceProcessor {
+  Future<PickedAsset> processMediaSource(
+    MediaSource source,
+    MediaProcessingOptions options,
+  );
+}

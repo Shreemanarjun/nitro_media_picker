@@ -59,6 +59,39 @@ typedef AssetBytesReader = Future<Uint8List> Function();
 typedef AssetChunkReader =
     Stream<Uint8List> Function({int? start, int? end, required int chunkSize});
 
+/// A source of media for [MediaPicker.importMedia].
+///
+/// The core source types cover every platform:
+/// [PathMediaSource] on native platforms, [UriMediaSource] on every platform,
+/// and [BytesMediaSource] on every platform. Web adds browser-backed sources
+/// (`WebFileMediaSource` and `WebBlobMediaSource`) in
+/// `package:nitro_media_picker/web.dart`.
+abstract base class MediaSource {
+  const MediaSource();
+}
+
+/// A local filesystem path. Supported on native platforms only; Web throws
+/// `E_UNSUPPORTED_OPERATION`.
+final class PathMediaSource extends MediaSource {
+  final String path;
+  const PathMediaSource(this.path);
+}
+
+/// A fetchable URI. Native platforms accept `file://` URIs and bare paths;
+/// Web fetches HTTP, HTTPS, and blob URLs.
+final class UriMediaSource extends MediaSource {
+  final String uri;
+  const UriMediaSource(this.uri);
+}
+
+/// In-memory encoded image or video bytes with a [fileExtension] hint such as
+/// `jpg` or `png`.
+final class BytesMediaSource extends MediaSource {
+  final Uint8List bytes;
+  final String fileExtension;
+  const BytesMediaSource(this.bytes, this.fileExtension);
+}
+
 /// Decoding and encoding options shared by picking, capturing, and
 /// post-processing.
 ///
@@ -952,6 +985,14 @@ class PickedAsset {
     );
   }
 
+  /// Writes the asset to [sink] in chunks from [openRead], without loading the
+  /// whole asset into memory. The sink is not closed.
+  Future<void> pipeTo(StreamSink<List<int>> sink) async {
+    await for (final chunk in openRead()) {
+      sink.add(chunk);
+    }
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -1110,6 +1151,50 @@ class PickProgress {
 
   @override
   String toString() => 'PickProgress(${stage.name}, $completed/$total)';
+}
+
+/// Event emitted by [MediaPicker.pickStream].
+sealed class PickEvent {
+  const PickEvent();
+}
+
+/// The picker request started.
+final class PickStarted extends PickEvent {
+  final PickMediaOptions options;
+  const PickStarted(this.options);
+}
+
+/// A platform progress update for the pick.
+final class PickProgressEvent extends PickEvent {
+  final PickProgress progress;
+  const PickProgressEvent(this.progress);
+}
+
+/// One picked asset, emitted in result order before [PickFinished].
+final class PickAssetEvent extends PickEvent {
+  final PickedAsset asset;
+  final int index;
+  final int total;
+  const PickAssetEvent(this.asset, this.index, this.total);
+}
+
+/// The pick operation finished. [result] may be canceled when the user closed
+/// the picker without selecting anything.
+final class PickFinished extends PickEvent {
+  final PickResult result;
+  const PickFinished(this.result);
+}
+
+/// The pick was canceled through [PickCancelToken] or stream cancellation.
+final class PickCanceled extends PickEvent {
+  const PickCanceled();
+}
+
+/// The pick failed with [error]. The stream closes after this event.
+final class PickFailed extends PickEvent {
+  final Object error;
+  final StackTrace stackTrace;
+  const PickFailed(this.error, this.stackTrace);
 }
 
 /// Result of [MediaPicker.pruneCache].

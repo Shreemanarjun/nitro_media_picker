@@ -7,6 +7,7 @@ import 'package:web/web.dart' as web;
 
 import 'models.dart';
 import 'platform.dart';
+import 'web_asset.dart';
 
 /// Creates the browser backend. Web needs no WASM module: file/camera inputs
 /// plus browser-native decode, resize and encode (OffscreenCanvas).
@@ -441,7 +442,8 @@ String _acceptFor(List<MediaKind> kinds) {
   return hasVideo ? 'video/*' : 'image/*';
 }
 
-class WebMediaPickerPlatform implements MediaPickerPlatform {
+class WebMediaPickerPlatform
+    implements MediaPickerPlatform, MediaSourceProcessor {
   WebMediaPickerPlatform();
 
   static const _capabilities = MediaPickerCapabilities(
@@ -729,6 +731,67 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
       kind: kind,
       options: options,
     );
+  }
+
+  @override
+  Future<PickedAsset> processMediaSource(
+    MediaSource source,
+    MediaProcessingOptions options,
+  ) async {
+    if (source is WebFileMediaSource) {
+      return _processWebBlob(
+        source.file,
+        fileName: source.file.name,
+        options: options,
+        sourceFile: source.file,
+      );
+    }
+    if (source is WebBlobMediaSource) {
+      final blob = source.blob;
+      final name =
+          (source.fileName != null && source.fileName!.isNotEmpty)
+              ? source.fileName!
+              : 'media';
+      return _processWebBlob(
+        blob,
+        fileName: name,
+        options: options,
+        kind: source.kind,
+      );
+    }
+    throw _err(
+      MediaPickerErrorCode.unsupportedOperation,
+      'This media source is not supported on web',
+    );
+  }
+
+  Future<PickedAsset> _processWebBlob(
+    web.Blob blob, {
+    required String fileName,
+    required MediaProcessingOptions options,
+    web.File? sourceFile,
+    MediaKind? kind,
+  }) async {
+    _emitProgress(PickStage.processing, 0, 1);
+    try {
+      final ext = fileName.contains('.') ? fileName.split('.').last : '';
+      final mime = blob.type.isEmpty ? _mimeForExtension(ext) : blob.type;
+      final resolvedKind =
+          kind ??
+          (mime.startsWith('video/') ? MediaKind.video : MediaKind.image);
+      final asset = await _assetFromBlob(
+        blob,
+        fileName: fileName,
+        kind: resolvedKind,
+        options: options,
+        sourceFile: sourceFile,
+      );
+      _emitProgress(PickStage.completed, 1, 1);
+      return asset;
+    } catch (_) {
+      _emitProgress(PickStage.failed);
+      rethrow;
+    }
   }
 
   @override
