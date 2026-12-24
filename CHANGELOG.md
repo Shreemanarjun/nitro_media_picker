@@ -1,4 +1,4 @@
-## Unreleased
+## 1.2.0
 
 ### Added
 
@@ -18,6 +18,15 @@
 - `package:nitro_media_picker/web.dart` with typed `web.Blob` (`asset.blob`) and `web.File` (`asset.file`) access for custom Web chunking and DOM integration.
 - Web EXIF probing is bounded to a 256 KiB prefix so `includeExif` does not read a large JPEG fully into memory.
 - Upgraded `nitro` and `nitro_generator` to 1.0.0 with regenerated bridges.
+
+### Verified
+
+- Unit tests: 59 pass under `dart test` and `flutter test`. Browser tests: 27 pass under `dart2js` and `dart2wasm`.
+- Native integration suite: 26 tests pass on macOS, the iOS simulator, and the Android emulator.
+- Release builds: `flutter build macos --release` and `flutter build apk --release` succeed.
+- DartNative builds: `dn build apk --debug` and `dn build ios --debug --simulator` succeed.
+- Windows: all plugin C++ translation units compile with `x86_64-w64-mingw32-g++` against MinGW-w64 Windows/WIC/Media Foundation headers; not executed on a Windows host in this environment.
+- Linux: `libnitro_media_picker.so` builds on Ubuntu 24.04 with GTK3 and GdkPixbuf, and a native Dart FFI smoke test passes 20 checks covering capabilities, resize/crop/cover/aspect geometry, animation preservation, cache listing, handles, streaming saves, cancellation, video metadata, validation, and release.
 
 
 ## 1.1.0

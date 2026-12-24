@@ -30,7 +30,7 @@
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^1.1.0
+  nitro_media_picker: ^1.2.0
 ```
 
 Requires Dart 3.7 or later and `nitro` ^1.0.0. Flutter apps require Flutter 3.29 or later. DartNative apps resolve the pure-Dart core without the Flutter SDK.
@@ -266,7 +266,7 @@ dependencies:
   dartnative_ios: ^1.0.0
   dartnative_android: ^1.0.0
   nitro: ^1.0.0
-  nitro_media_picker: ^1.1.0
+  nitro_media_picker: ^1.2.0
 ```
 
 Run `dn pub get`. DartNative adds `NitroMediaPickerPlugin` to the generated Android plugin registrant. The Dart API needs no extra registrant call: import `package:nitro_media_picker/nitro_media_picker.dart` and use the quick-start code.
