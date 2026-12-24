@@ -10,4 +10,5 @@ analyzer:
     - macos/**
     - linux/**
     - lib/src/generated/**
+    - lib/src/*.g.dart
     - example/**

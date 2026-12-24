@@ -33,14 +33,14 @@ environment:
 # Pure Dart: no Flutter SDK dependency, so the core runs under DartNative or
 # any Dart host. The Flutter example lives in example/.
 dependencies:
-  nitro: ^0.9.3
+  nitro: ^1.0.0
   web: ^1.1.0
 
 dev_dependencies:
   test: ^1.25.8
   lints: ^6.0.0
   build_runner: ^2.4.0
-  nitro_generator: ^0.9.3
+  nitro_generator: ^1.0.0
 
 flutter:
   plugin:

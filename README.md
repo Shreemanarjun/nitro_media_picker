@@ -30,7 +30,7 @@ dependencies:
   nitro_media_picker: ^1.1.0
 ```
 
-Requires Dart 3.7 or later and `nitro` ^0.9.3. Flutter apps require Flutter 3.29 or later. DartNative apps resolve the pure-Dart core without the Flutter SDK.
+Requires Dart 3.7 or later and `nitro` ^1.0.0. Flutter apps require Flutter 3.29 or later. DartNative apps resolve the pure-Dart core without the Flutter SDK.
 
 ## Quick start
 
@@ -258,7 +258,7 @@ dependencies:
   dartnative: ^1.0.0
   dartnative_ios: ^1.0.0
   dartnative_android: ^1.0.0
-  nitro: ^0.9.3
+  nitro: ^1.0.0
   nitro_media_picker: ^1.1.0
 ```
 

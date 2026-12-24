@@ -137,7 +137,7 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
     const std::string ext = mmp::normalizeExt(sourceExt);
     const bool noResize = options.maxWidth <= 0 && options.maxHeight <= 0;
 
-    if (options.format == NATIVEOUTPUTFORMAT_ORIGINAL && noResize) {
+    if (options.format == NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL && noResize) {
         const fs::path dest = mmp::uniqueFile(ext);
         bool wrote = false;
         if (sourceFile != nullptr) {
@@ -151,7 +151,7 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
             throw std::runtime_error("E_PROCESSING_FAILED: Could not write image");
         }
         const std::string mime = sourceMime.rfind("image/", 0) == 0 ? sourceMime : mmp::mimeForExt(ext);
-        return mmp::makePicked(dest, NATIVEMEDIAKIND_IMAGE, mime, displayedW, displayedH, 0, exifJson);
+        return mmp::makePicked(dest, NITRO_NITRO_MEDIA_PICKER_NATIVEMEDIAKIND_IMAGE, mime, displayedW, displayedH, 0, exifJson);
     }
 
     GdkPixbuf* oriented = applyOrientation(raw, orientation);
@@ -182,8 +182,8 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
     }
 
     const std::string lowerMime = mmp::lower(sourceMime);
-    const bool png = options.format == NATIVEOUTPUTFORMAT_PNG ||
-                     (options.format == NATIVEOUTPUTFORMAT_ORIGINAL && lowerMime == "image/png");
+    const bool png = options.format == NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_PNG ||
+                     (options.format == NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL && lowerMime == "image/png");
     const std::string outExt = png ? "png" : "jpg";
     const fs::path dest = mmp::uniqueFile(outExt);
     GError* error = nullptr;
@@ -206,7 +206,7 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
         fs::remove(dest, ec);
         throw std::runtime_error("E_PROCESSING_FAILED: Could not encode image: " + message);
     }
-    return mmp::makePicked(dest, NATIVEMEDIAKIND_IMAGE, png ? "image/png" : "image/jpeg",
+    return mmp::makePicked(dest, NITRO_NITRO_MEDIA_PICKER_NATIVEMEDIAKIND_IMAGE, png ? "image/png" : "image/jpeg",
                            outW, outH, 0, exifJson);
 }
 
@@ -332,7 +332,7 @@ PickedMedia processVideoFile(const fs::path& source) {
     }
     Mp4Info info;
     if (ext == "mp4" || ext == "mov" || ext == "m4v") info = mp4Info(dest);
-    return mmp::makePicked(dest, NATIVEMEDIAKIND_VIDEO, mmp::mimeForExt(ext), info.width, info.height,
+    return mmp::makePicked(dest, NITRO_NITRO_MEDIA_PICKER_NATIVEMEDIAKIND_VIDEO, mmp::mimeForExt(ext), info.width, info.height,
                            info.durationMs, "");
 }
 
