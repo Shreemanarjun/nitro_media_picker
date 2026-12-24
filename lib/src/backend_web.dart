@@ -95,6 +95,24 @@ Future<Uint8List> _bytesOf(web.Blob blob) async {
   return buffer.toDart.asUint8List();
 }
 
+/// Streams [blob] in slices of at most [chunkSize], so the browser reads only
+/// one chunk into Dart memory at a time.
+Stream<Uint8List> _blobChunks(
+  web.Blob blob, {
+  int? start,
+  int? end,
+  required int chunkSize,
+}) async* {
+  final from = start ?? 0;
+  final to = end ?? blob.size;
+  for (var offset = from; offset < to; offset += chunkSize) {
+    final next = math.min(offset + chunkSize, to);
+    final slice = blob.slice(offset, next);
+    final buffer = await slice.arrayBuffer().toDart;
+    yield buffer.toDart.asUint8List();
+  }
+}
+
 Future<void> _awaitElement(web.HTMLImageElement img) async {
   try {
     await img.decode().toDart;
@@ -260,6 +278,7 @@ Future<PickedAsset> _assetFromBlob(
   required MediaKind kind,
   required MediaProcessingOptions options,
   String? assetId,
+  web.File? sourceFile,
 }) async {
   final declaredMime =
       blob.type.isEmpty
@@ -287,6 +306,11 @@ Future<PickedAsset> _assetFromBlob(
               })
               : null,
       readBytes: () => _bytesOf(blob),
+      openRead:
+          ({int? start, int? end, required int chunkSize}) =>
+              _blobChunks(blob, start: start, end: end, chunkSize: chunkSize),
+      webBlob: blob,
+      webFile: sourceFile,
     );
   }
 
@@ -313,13 +337,17 @@ Future<PickedAsset> _assetFromBlob(
   if (options.includeExif) {
     // Browsers strip metadata from canvas-encoded output, so read what the
     // browser can from the source bytes (JPEG EXIF subset) and always report
-    // displayed dimensions.
+    // displayed dimensions. EXIF APP1 lives near the start, so probe a bounded
+    // prefix instead of materializing a potentially huge image.
     final map = <String, dynamic>{
       'ImageWidth': after.width,
       'ImageHeight': after.height,
     };
     try {
-      final parsed = _parseJpegExif(await _bytesOf(blob));
+      const exifProbeBytes = 256 * 1024;
+      final probe =
+          blob.size <= exifProbeBytes ? blob : blob.slice(0, exifProbeBytes);
+      final parsed = _parseJpegExif(await _bytesOf(probe));
       if (parsed.isNotEmpty) map.addAll(parsed);
     } catch (_) {}
     map['ImageWidth'] = after.width;
@@ -338,6 +366,11 @@ Future<PickedAsset> _assetFromBlob(
     assetId: assetId,
     exif: exif,
     readBytes: () => _bytesOf(encoded),
+    openRead:
+        ({int? start, int? end, required int chunkSize}) =>
+            _blobChunks(encoded, start: start, end: end, chunkSize: chunkSize),
+    webBlob: encoded,
+    webFile: passthrough ? sourceFile : null,
   );
 }
 
@@ -507,6 +540,7 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
                 fileName: file.name,
                 kind: kind,
                 options: options.processing,
+                sourceFile: file,
               ),
             );
             _emitProgress(PickStage.processing, assets.length, selected.length);
@@ -542,6 +576,7 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
         fileName: file.name,
         kind: options.kind,
         options: options.processing,
+        sourceFile: file,
       );
       _emitProgress(PickStage.completed, 1, 1);
       return PickResult.picked([asset]);
@@ -737,6 +772,7 @@ class WebMediaPickerPlatform implements MediaPickerPlatform {
       fileName: 'image.$fileExtension',
       kind: MediaKind.image,
       options: options,
+      sourceFile: file,
     );
   }
 }

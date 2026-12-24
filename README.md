@@ -136,6 +136,8 @@ On Web, `supportsWebpOutput` is true because most browsers can encode WebP in ca
 Web details:
 
 - `PickedAsset.path` is `null`. `PickedAsset.uri` is a `blob:` URL created by this package.
+- `PickedAsset.openRead()` slices the browser `Blob` one chunk at a time, and `readRange()` returns only the requested bytes. `readBytes()` still materializes the whole file, so use the chunked methods for large media. Import `package:nitro_media_picker/web.dart` to access the typed `web.Blob` (`asset.blob`) or original `web.File` (`asset.file`) directly.
+- A passthrough pick keeps the original browser `File`; resized or re-encoded images expose the encoded `Blob` as `asset.blob` with `asset.file == null`. Commented `includeExif` reads at most a 256 KiB prefix for the JPEG EXIF subset.
 - `clearCache`, `pruneCache`, and `deleteAsset` revoke tracked blob URLs.
 - `saveAsset` starts a browser download named after `PickedAsset.fileName`.
 - `processFile` has no filesystem to read. Use `processBytes` for bytes or `processUri` for a fetchable URL.
@@ -394,7 +396,10 @@ A pre-canceled token fails before the picker opens. When a wait is canceled whil
 - `duration`: `durationMs` as a `Duration`.
 - `extension`: lower-case extension from `fileName` without the dot, or an empty string.
 - `isInMemory`: true when `path` is `null`.
-- `readBytes()`: reads the cache file on native platforms or reads the stored blob bytes on Web. Returns `Future<Uint8List>`.
+- `readBytes()`: reads the cache file on native platforms or reads the stored blob bytes on Web. Returns `Future<Uint8List>`. This loads the whole asset into memory.
+- `openRead({int? start, int? end, int chunkSize = PickedAsset.defaultChunkSize})`: streams the asset in `Uint8List` chunks of at most `chunkSize` bytes. `start` is inclusive, `end` is exclusive, and both default to the full file. Native platforms read the cache file incrementally; Web slices the browser `Blob` incrementally without loading the whole file into Dart memory. Invalid ranges or a non-positive `chunkSize` throw `MediaPickerException` with `E_INVALID_OPTIONS`.
+- `readRange(int start, [int? end])`: reads only the requested byte range into a `Uint8List`, using the same streaming primitives. Returns an empty list for an empty range.
+- On Web only, `import 'package:nitro_media_picker/web.dart'` adds `asset.blob` (`web.Blob?`) and `asset.file` (`web.File?`, present when the original picked file is returned untouched) for custom chunking or DOM integration.
 
 #### ExifMetadata
 
@@ -709,18 +714,18 @@ dart test test/models_test.dart
 cd example && flutter analyze && cd ..
 ```
 
-The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 43 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
+The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 46 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, chunked `openRead` and `readRange` behavior, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
 
 ### Browser tests
 
 Run both compilers because `dart2wasm` catches `js_interop` boundary errors that `dart2js` misses:
 
 ```bash
-flutter pub run test -p chrome test/web_backend_test.dart
-flutter pub run test -p chrome -c dart2wasm test/web_backend_test.dart
+dart test -p chrome test/web_backend_test.dart
+dart test -p chrome -c dart2wasm test/web_backend_test.dart
 ```
 
-The browser suite contains 18 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `processUri`, blob URL cache tracking, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
+The browser suite contains 20 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processUri`, blob URL cache tracking, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
 
 ### Native integration tests
 
@@ -733,7 +738,7 @@ flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
 flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
-List simulators and Android devices with `flutter devices`. The suite has 20 tests and covers resizing, passthrough copies, HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `generateThumbnail`, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
+List simulators and Android devices with `flutter devices`. The suite has 21 tests and covers resizing, passthrough copies, HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, chunked `openRead` and `readRange`, `generateThumbnail`, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
 
 The Android run also processes `example/assets/large_6000x5000.jpg`, a 30 MP image. It checks that the 96 MB decoded-bitmap budget produces a 3000 by 2500 result. Other platforms skip that test.
 

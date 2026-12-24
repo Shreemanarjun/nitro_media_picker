@@ -10,6 +10,7 @@ import 'dart:typed_data';
 
 import 'package:nitro_media_picker/nitro_media_picker.dart';
 import 'package:nitro_media_picker/src/backend_web.dart';
+import 'package:nitro_media_picker/web.dart' show PickedAssetWeb;
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;
 
@@ -388,6 +389,79 @@ void main() {
     } finally {
       web.URL.revokeObjectURL(url);
     }
+  });
+
+  test(
+    'openRead streams Blob slices and readRange reads only the range',
+    () async {
+      final png = await _encodeCanvas(300, 300, 'image/png');
+      final asset = await platform.processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(),
+      );
+      final expected = await asset.readBytes();
+      final chunks = await asset.openRead(chunkSize: 256).toList();
+      expect(chunks.length, greaterThan(1));
+      expect(chunks.every((c) => c.length <= 256), isTrue);
+      expect(chunks.expand((c) => c), expected);
+
+      final ranged =
+          await asset.openRead(start: 10, end: 800, chunkSize: 200).toList();
+      expect(ranged.every((c) => c.length <= 200), isTrue);
+      expect(ranged.expand((c) => c), expected.sublist(10, 800));
+      expect(await asset.readRange(10, 800), expected.sublist(10, 800));
+      expect(await asset.readRange(0, 64), expected.sublist(0, 64));
+      expect(await asset.readRange(64, 64), isEmpty);
+      expect(await asset.readRange(expected.length), isEmpty);
+      expect(
+        () => asset.openRead(chunkSize: 0),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.invalidOptions,
+          ),
+        ),
+      );
+      await expectLater(
+        asset.readRange(0, expected.length + 1),
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.invalidOptions,
+          ),
+        ),
+      );
+    },
+  );
+
+  test('web asset exposes the original File and Blob', () async {
+    final png = await _encodeCanvas(32, 32, 'image/png');
+    final asset = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(),
+    );
+    expect(asset.webBlob, isA<web.Blob>());
+    expect(asset.webFile, isA<web.File>());
+    expect(asset.blob, isA<web.Blob>());
+    expect(asset.file, isA<web.File>());
+    expect(asset.file!.name, 'image.png');
+    expect(asset.file!.size, asset.fileSize);
+    expect(asset.blob!.type, 'image/png');
+
+    final resized = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(maxWidth: 16, format: OutputFormat.jpeg),
+    );
+    expect(resized.blob, isA<web.Blob>());
+    expect(resized.blob!.type, 'image/jpeg');
+    expect(resized.file, isNull);
+    expect(resized.webFile, isNull);
+    expect(resized.blob!.size, resized.fileSize);
   });
 
   test('pruneCache enforces maxAge and maxBytes on tracked blobs', () async {

@@ -147,7 +147,18 @@ PickedAsset _asset(PickedMedia m) {
     assetId: m.assetId.isEmpty ? null : m.assetId,
     exif: exif,
     readBytes: file?.readAsBytes,
+    openRead:
+        file == null
+            ? null
+            : ({int? start, int? end, required int chunkSize}) =>
+                _fileChunks(file, start: start, end: end),
   );
+}
+
+Stream<Uint8List> _fileChunks(File file, {int? start, int? end}) async* {
+  await for (final chunk in file.openRead(start, end)) {
+    yield chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+  }
 }
 
 PickResult _result(List<PickedMedia> media) =>

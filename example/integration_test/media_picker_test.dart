@@ -240,6 +240,32 @@ void main() {
     expect((await asset.readBytes()).length, asset.fileSize);
   });
 
+  testWidgets('openRead streams file chunks and readRange slices them', (
+    tester,
+  ) async {
+    final png = await makePng(160, 80);
+    final asset = await processBytes(png, 'png');
+    final expected = await asset.readBytes();
+    expect(expected, png);
+    expect(expected.length, greaterThan(64));
+
+    final chunks = await asset.openRead(chunkSize: 64).toList();
+    expect(chunks.length, greaterThan(1));
+    expect(chunks.every((c) => c.length <= 64), isTrue);
+    expect(chunks.expand((c) => c), expected);
+
+    final rangeEnd = expected.length < 300 ? expected.length - 1 : 300;
+    expect(rangeEnd, greaterThan(17));
+    final ranged = await asset
+        .openRead(start: 17, end: rangeEnd, chunkSize: 32)
+        .toList();
+    expect(ranged.every((c) => c.length <= 32), isTrue);
+    expect(ranged.expand((c) => c), expected.sublist(17, rangeEnd));
+    expect(await asset.readRange(17, rangeEnd), expected.sublist(17, rangeEnd));
+    expect(await asset.readRange(expected.length), isEmpty);
+    expect(await asset.openRead(start: expected.length).toList(), isEmpty);
+  });
+
   testWidgets('original format with no size limit copies bytes untouched', (
     tester,
   ) async {

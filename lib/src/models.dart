@@ -5,6 +5,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 /// The kinds of media the picker offers.
@@ -52,6 +53,11 @@ enum CameraDevice {
 
 /// Reads the bytes of a picked asset. Supplied by the active backend.
 typedef AssetBytesReader = Future<Uint8List> Function();
+
+/// Opens a chunked byte stream for a picked asset. Supplied by the active
+/// backend so Web can slice a `Blob` without materializing the whole file.
+typedef AssetChunkReader =
+    Stream<Uint8List> Function({int? start, int? end, required int chunkSize});
 
 /// Decoding and encoding options shared by picking, capturing, and
 /// post-processing.
@@ -782,7 +788,21 @@ class PickedAsset {
   /// Normalized EXIF and GPS metadata when `includeExif` was requested.
   final ExifMetadata? exif;
 
+  /// Default byte count for each chunk yielded by [openRead].
+  static const int defaultChunkSize = 64 * 1024;
+
   final AssetBytesReader? _readBytes;
+  final AssetChunkReader? _openRead;
+
+  /// Opaque browser `Blob` or `File` behind this asset on Web, or `null` on
+  /// native platforms and fake assets. Import `package:nitro_media_picker/web.dart`
+  /// for the typed `web.Blob` and `web.File` getters.
+  final Object? webBlob;
+
+  /// Opaque browser `File` when the picked file is returned untouched, or
+  /// `null` otherwise. Import `package:nitro_media_picker/web.dart` for the
+  /// typed getter.
+  final Object? webFile;
 
   const PickedAsset({
     this.path,
@@ -797,7 +817,11 @@ class PickedAsset {
     this.assetId,
     this.exif,
     AssetBytesReader? readBytes,
-  }) : _readBytes = readBytes;
+    AssetChunkReader? openRead,
+    this.webBlob,
+    this.webFile,
+  }) : _readBytes = readBytes,
+       _openRead = openRead;
 
   /// Whether the asset lives in memory (web) rather than on disk.
   bool get isInMemory => path == null;
@@ -812,17 +836,120 @@ class PickedAsset {
     return fileName.substring(dot + 1).toLowerCase();
   }
 
-  /// Reads the asset bytes. Native platforms read the cache file. Web reads
-  /// the stored blob bytes.
-  Future<Uint8List> readBytes() async {
-    final reader = _readBytes;
-    if (reader == null) {
+  void _validateRange(int? start, int? end, int chunkSize) {
+    if (chunkSize <= 0) {
       throw const MediaPickerException(
-        MediaPickerErrorCode.unsupportedOperation,
-        'This PickedAsset has no byte reader attached',
+        MediaPickerErrorCode.invalidOptions,
+        'chunkSize must be greater than zero',
       );
     }
-    return reader();
+    final from = start ?? 0;
+    if (from < 0) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'start must be zero or greater',
+      );
+    }
+    final to = end ?? fileSize;
+    if (to < from) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'end must be greater than or equal to start',
+      );
+    }
+    if (from > fileSize || to > fileSize) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'Byte range $from..$to is outside the asset size of $fileSize bytes',
+      );
+    }
+  }
+
+  /// Streams bytes in chunks of at most [chunkSize] bytes.
+  ///
+  /// [start] is inclusive and defaults to zero. [end] is exclusive and
+  /// defaults to [fileSize]. On native platforms this uses a streaming file
+  /// read. On Web this slices the browser `Blob` one chunk at a time, so the
+  /// whole asset is never materialized in Dart memory unless the caller
+  /// collects every chunk. Both bounds are validated against [fileSize].
+  Stream<Uint8List> openRead({
+    int? start,
+    int? end,
+    int chunkSize = defaultChunkSize,
+  }) {
+    _validateRange(start, end, chunkSize);
+    final from = start ?? 0;
+    final to = end ?? fileSize;
+    if (from >= to) return const Stream<Uint8List>.empty();
+    final reader = _openRead;
+    if (reader != null) {
+      final stream = reader(start: from, end: to, chunkSize: chunkSize);
+      return _limitChunks(stream, chunkSize);
+    }
+    return _fallbackChunks(from, to, chunkSize);
+  }
+
+  Stream<Uint8List> _limitChunks(
+    Stream<Uint8List> source,
+    int chunkSize,
+  ) async* {
+    await for (final chunk in source) {
+      if (chunk.isEmpty) continue;
+      if (chunk.length <= chunkSize) {
+        yield chunk;
+        continue;
+      }
+      for (var offset = 0; offset < chunk.length; offset += chunkSize) {
+        final end = math.min(offset + chunkSize, chunk.length);
+        yield Uint8List.sublistView(chunk, offset, end);
+      }
+    }
+  }
+
+  Stream<Uint8List> _fallbackChunks(int from, int to, int chunkSize) async* {
+    final bytes = await readBytes();
+    final stop = math.min(to, bytes.length);
+    for (var offset = from; offset < stop; offset += chunkSize) {
+      final end = math.min(offset + chunkSize, stop);
+      yield Uint8List.sublistView(bytes, offset, end);
+    }
+  }
+
+  /// Reads a byte range without loading the whole asset.
+  ///
+  /// [start] is inclusive and [end] is exclusive; `null` reads through
+  /// [fileSize]. Returns an empty list when the range is empty. On Web the
+  /// bytes come from sliced `Blob` chunks rather than a full `arrayBuffer()`.
+  Future<Uint8List> readRange(int start, [int? end]) async {
+    _validateRange(start, end, defaultChunkSize);
+    final to = end ?? fileSize;
+    if (start >= to) return Uint8List(0);
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in openRead(start: start, end: to)) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  /// Reads the entire asset bytes. Native platforms read the cache file. Web
+  /// reads the stored blob bytes.
+  ///
+  /// This loads the whole asset into memory. Use [openRead] or [readRange]
+  /// when the file may be large.
+  Future<Uint8List> readBytes() async {
+    final reader = _readBytes;
+    if (reader != null) return reader();
+    if (_openRead != null) {
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in openRead()) {
+        builder.add(chunk);
+      }
+      return builder.takeBytes();
+    }
+    throw const MediaPickerException(
+      MediaPickerErrorCode.unsupportedOperation,
+      'This PickedAsset has no byte reader attached',
+    );
   }
 
   @override

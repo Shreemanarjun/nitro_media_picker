@@ -519,6 +519,94 @@ void main() {
       );
     });
 
+    test('openRead chunks and slices bytes from a fallback reader', () async {
+      final bytes = Uint8List.fromList(List.generate(10, (i) => i));
+      final asset = PickedAsset(
+        uri: 'blob:fallback',
+        kind: MediaKind.image,
+        mimeType: 'image/png',
+        width: 1,
+        height: 1,
+        fileSize: bytes.length,
+        fileName: 'fallback.png',
+        readBytes: () async => bytes,
+      );
+      final chunks = await asset.openRead(chunkSize: 3).toList();
+      expect(chunks.map((c) => c.length), [3, 3, 3, 1]);
+      expect(chunks.expand((c) => c), bytes);
+      expect(chunks.every((c) => c.length <= 3), isTrue);
+
+      final ranged =
+          await asset.openRead(start: 2, end: 8, chunkSize: 2).toList();
+      expect(ranged.map((c) => c.length), [2, 2, 2]);
+      expect(ranged.expand((c) => c), [2, 3, 4, 5, 6, 7]);
+      expect(await asset.readRange(1, 4), [1, 2, 3]);
+      expect(await asset.readRange(5), [5, 6, 7, 8, 9]);
+      expect(await asset.readRange(3, 3), isEmpty);
+      expect(await asset.readRange(bytes.length, bytes.length), isEmpty);
+      expect(await asset.openRead(start: bytes.length).toList(), isEmpty);
+    });
+
+    test('openRead uses the backend stream and enforces chunk size', () async {
+      int? seenStart;
+      int? seenEnd;
+      int? seenChunk;
+      final asset = PickedAsset(
+        uri: 'blob:stream',
+        kind: MediaKind.image,
+        mimeType: 'image/png',
+        width: 1,
+        height: 1,
+        fileSize: 7,
+        fileName: 'stream.png',
+        openRead: ({int? start, int? end, required int chunkSize}) {
+          seenStart = start;
+          seenEnd = end;
+          seenChunk = chunkSize;
+          final all = [1, 2, 3, 4, 5, 6, 7];
+          final from = start ?? 0;
+          final to = end ?? all.length;
+          return Stream.fromIterable([
+            Uint8List.fromList(all.sublist(from, to)),
+          ]);
+        },
+      );
+      final chunks = await asset.openRead(chunkSize: 3).toList();
+      expect(seenStart, 0);
+      expect(seenEnd, 7);
+      expect(seenChunk, 3);
+      expect(chunks.map((c) => c.toList()), [
+        [1, 2, 3],
+        [4, 5, 6],
+        [7],
+      ]);
+      expect(await asset.readBytes(), [1, 2, 3, 4, 5, 6, 7]);
+      expect(await asset.readRange(2, 5), [3, 4, 5]);
+    });
+
+    test('openRead rejects invalid chunk sizes and byte ranges', () async {
+      final asset = _asset('range.jpg');
+      Matcher invalidOptions() => throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.invalidOptions,
+        ),
+      );
+      expect(() => asset.openRead(chunkSize: 0), invalidOptions());
+      expect(() => asset.openRead(chunkSize: -1), invalidOptions());
+      expect(() => asset.openRead(start: -1), invalidOptions());
+      expect(() => asset.openRead(start: 2, end: 1), invalidOptions());
+      expect(() => asset.openRead(end: asset.fileSize + 1), invalidOptions());
+      expect(() => asset.openRead(start: asset.fileSize + 1), invalidOptions());
+      await expectLater(asset.readRange(-1), invalidOptions());
+      await expectLater(
+        asset.readRange(0, asset.fileSize + 1),
+        invalidOptions(),
+      );
+      await expectLater(asset.readRange(4, 2), invalidOptions());
+    });
+
     test('asset equality, duration and optional metadata', () {
       final video = PickedAsset(
         path: '/tmp/v.mp4',
