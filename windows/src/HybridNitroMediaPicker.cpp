@@ -25,7 +25,9 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <cmath>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -222,9 +224,13 @@ PickedMedia processWicImage(IWICImagingFactory* factory,
     const int64_t displayedH = swapped ? srcW : srcH;
     const std::string exifJson = options.includeExif ? buildExifJson(reader, orientation) : "";
     const std::string ext = mmp::normalizeExt(sourceExt);
-    const bool noResize = options.maxWidth <= 0 && options.maxHeight <= 0;
+    const mmp::ImageGeometryPlan geometry = mmp::planImageGeometry(displayedW, displayedH, options);
+    const bool needsReencode =
+        options.format != NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL ||
+        !geometry.fullCrop || geometry.targetW != displayedW || geometry.targetH != displayedH ||
+        options.stripMetadata;
 
-    if (options.format == NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL && noResize) {
+    if (!needsReencode) {
         const fs::path dest = mmp::uniqueFile(ext);
         bool wrote = false;
         if (sourceFile != nullptr) {
@@ -241,23 +247,57 @@ PickedMedia processWicImage(IWICImagingFactory* factory,
         return mmp::makePicked(dest, NITRO_NITRO_MEDIA_PICKER_NATIVEMEDIAKIND_IMAGE, mime, displayedW, displayedH, 0, exifJson);
     }
 
-    double scale = 1.0;
-    if (options.maxWidth > 0 && displayedW > options.maxWidth) {
-        scale = std::min(scale, (double)options.maxWidth / (double)displayedW);
+    if (options.preserveAnimation) {
+        std::vector<uint8_t> probe;
+        const uint8_t* probeData = nullptr;
+        size_t probeSize = 0;
+        if (sourceBytes != nullptr) {
+            probeData = sourceBytes->data();
+            probeSize = sourceBytes->size();
+        } else if (sourceFile != nullptr && mmp::readFileBytes(*sourceFile, probe)) {
+            probeData = probe.data();
+            probeSize = probe.size();
+        }
+        if (mmp::isAnimatedImageData(probeData, probeSize, ext)) {
+            throw std::runtime_error(
+                "E_UNSUPPORTED_OPERATION: Animated images cannot be transformed while preserveAnimation is true; set preserveAnimation: false to flatten the animation");
+        }
     }
-    if (options.maxHeight > 0 && displayedH > options.maxHeight) {
-        scale = std::min(scale, (double)options.maxHeight / (double)displayedH);
-    }
-    const UINT targetW = (UINT)std::max<int64_t>(1, (int64_t)((double)displayedW * scale + 0.5));
-    const UINT targetH = (UINT)std::max<int64_t>(1, (int64_t)((double)displayedH * scale + 0.5));
 
     ComPtr<IWICBitmapSource> oriented = applyOrientation(factory, source, orientation);
     if (!oriented) {
         throw std::runtime_error("E_PROCESSING_FAILED: Could not orient image");
     }
+    ComPtr<IWICBitmapSource> croppedSource;
+    if (!geometry.fullCrop) {
+        WICRect rect;
+        rect.X = (INT)std::llround(geometry.left * (double)srcW);
+        rect.Y = (INT)std::llround(geometry.top * (double)srcH);
+        rect.Width = (INT)std::max<int64_t>(1, std::llround((geometry.right - geometry.left) * (double)srcW));
+        rect.Height = (INT)std::max<int64_t>(1, std::llround((geometry.bottom - geometry.top) * (double)srcH));
+        if (rect.X < 0) rect.X = 0;
+        if (rect.Y < 0) rect.Y = 0;
+        if (rect.X >= (INT)srcW) rect.X = (INT)srcW - 1;
+        if (rect.Y >= (INT)srcH) rect.Y = (INT)srcH - 1;
+        if (rect.X + rect.Width > (INT)srcW) rect.Width = (INT)srcW - rect.X;
+        if (rect.Y + rect.Height > (INT)srcH) rect.Height = (INT)srcH - rect.Y;
+        ComPtr<IWICBitmapClipper> clipper;
+        if (FAILED(factory->CreateBitmapClipper(&clipper)) ||
+            FAILED(clipper->Initialize(oriented.Get(), &rect))) {
+            throw std::runtime_error("E_PROCESSING_FAILED: Could not crop image");
+        }
+        clipper.As(&croppedSource);
+    }
+    IWICBitmapSource* cropInput = croppedSource ? croppedSource.Get() : oriented.Get();
+    UINT cropW = 0, cropH = 0;
+    if (FAILED(cropInput->GetSize(&cropW, &cropH))) {
+        throw std::runtime_error("E_PROCESSING_FAILED: Could not read cropped dimensions");
+    }
+    const UINT targetW = (UINT)std::max<int64_t>(1, std::min<int64_t>((int64_t)cropW, geometry.targetW));
+    const UINT targetH = (UINT)std::max<int64_t>(1, std::min<int64_t>((int64_t)cropH, geometry.targetH));
     ComPtr<IWICBitmapScaler> scaler;
     if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-        FAILED(scaler->Initialize(oriented.Get(), targetW, targetH, WICBitmapInterpolationModeFant))) {
+        FAILED(scaler->Initialize(cropInput, targetW, targetH, WICBitmapInterpolationModeFant))) {
         throw std::runtime_error("E_PROCESSING_FAILED: Could not scale image");
     }
 
@@ -441,7 +481,8 @@ std::vector<std::string> showOpenDialog(const NativePickerOptions& options) {
 /// Processes picked paths with at most 3 worker threads, preserving order.
 std::vector<PickedMedia> processPickedPaths(const std::vector<std::string>& paths,
                                             const NativePickerOptions& options,
-                                            IWICImagingFactory* factory) {
+                                            IWICImagingFactory* factory,
+                                            const std::function<void(const PickedMedia&)>& onAsset) {
     std::vector<PickedMedia> results(paths.size());
     std::atomic<size_t> next{0};
     std::mutex errorMutex;
@@ -462,6 +503,7 @@ std::vector<PickedMedia> processPickedPaths(const std::vector<std::string>& path
                     throw std::runtime_error("E_UNSUPPORTED_MEDIA: Picked item is not one of the requested media kinds");
                 }
                 results[index] = video ? processVideoFile(path) : processImageFile(factory, path, options);
+                if (onAsset) onAsset(results[index]);
             } catch (...) {
                 std::lock_guard<std::mutex> lock(errorMutex);
                 if (!firstError) firstError = std::current_exception();
@@ -517,7 +559,9 @@ public:
                                             IID_PPV_ARGS(&factory)))) {
                     throw std::runtime_error("E_PROCESSING_FAILED: Could not create the image factory");
                 }
-                auto results = processPickedPaths(paths, options, factory.Get());
+                auto results = processPickedPaths(paths, options, factory.Get(), [this](const PickedMedia& media) {
+                    emit_onPickedAsset(media.toNativeBuffer());
+                });
                 emitProgress(1, (int64_t)results.size(), (int64_t)paths.size());
                 emitProgress(2, (int64_t)results.size(), (int64_t)paths.size());
                 mmp::postPickedList(dartPort, results);
@@ -575,6 +619,10 @@ public:
             mmp::reportException(err, e.what());
             mmp::postNull(dartPort);
         }
+    }
+
+    void cacheDirectory(NitroError*, int64_t dartPort) override {
+        mmp::postString(dartPort, mmp::cacheDir().u8string());
     }
 
     void processEncodedImage(const uint8_t* data, size_t dataLength, const std::string& fileExtension,

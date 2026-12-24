@@ -92,6 +92,81 @@ final class BytesMediaSource extends MediaSource {
   const BytesMediaSource(this.bytes, this.fileExtension);
 }
 
+/// Media bytes copied from the system clipboard by the host app.
+///
+/// [fileExtension] is a format hint such as `png` when [fileName] does not
+/// carry one. On native platforms and Web this is imported through the same
+/// pipeline as [BytesMediaSource]. Web also offers
+/// `readWebClipboardMedia()` in `package:nitro_media_picker/web.dart` to pull
+/// clipboard images directly from the browser.
+final class ClipboardMediaSource extends MediaSource {
+  final Uint8List bytes;
+  final String fileExtension;
+  final String? fileName;
+  const ClipboardMediaSource(this.bytes, this.fileExtension, {this.fileName});
+}
+
+/// How an image is fitted inside the requested [MediaProcessingOptions.maxWidth]
+/// and [MediaProcessingOptions.maxHeight] box.
+enum ImageFit {
+  /// Scale down until the whole image fits inside the box. The default.
+  contain,
+
+  /// Scale to cover the box and center-crop the overflow.
+  cover,
+}
+
+/// A crop rectangle in normalized coordinates from 0 to 1, relative to the
+/// displayed image after EXIF orientation is applied.
+///
+/// For example `CropRect(left: 0, top: 0, right: 1, bottom: 0.5)` keeps the top
+/// half of the image.
+class CropRect {
+  final double left;
+  final double top;
+  final double right;
+  final double bottom;
+
+  const CropRect({
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+  });
+
+  factory CropRect.fromJson(Map<String, dynamic> json) => CropRect(
+    left: (json['left'] as num).toDouble(),
+    top: (json['top'] as num).toDouble(),
+    right: (json['right'] as num).toDouble(),
+    bottom: (json['bottom'] as num).toDouble(),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'left': left,
+    'top': top,
+    'right': right,
+    'bottom': bottom,
+  };
+
+  double get width => right - left;
+  double get height => bottom - top;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CropRect &&
+          other.left == left &&
+          other.top == top &&
+          other.right == right &&
+          other.bottom == bottom;
+
+  @override
+  int get hashCode => Object.hash(left, top, right, bottom);
+
+  @override
+  String toString() => 'CropRect($left, $top, $right, $bottom)';
+}
+
 /// Decoding and encoding options shared by picking, capturing, and
 /// post-processing.
 ///
@@ -103,6 +178,20 @@ class MediaProcessingOptions {
   /// Scale images down so the longest side fits this height, in pixels.
   final int? maxHeight;
 
+  /// Shorthand that caps the longest side of an image, equivalent to setting
+  /// both [maxWidth] and [maxHeight] to the same value.
+  final int? maxDimension;
+
+  /// How the image is fitted inside the [maxWidth] and [maxHeight] box.
+  final ImageFit fit;
+
+  /// Center-crop the image to this width divided by height ratio, for example
+  /// `1` for square or `16 / 9` for widescreen.
+  final double? aspectRatio;
+
+  /// Crop the displayed image to this normalized rectangle before resizing.
+  final CropRect? crop;
+
   /// Encoder quality from 0 to 1, used only when an image is re-encoded.
   final double quality;
 
@@ -111,8 +200,20 @@ class MediaProcessingOptions {
 
   /// Include EXIF, GPS, and TIFF metadata in [PickedAsset.exif]. On Apple
   /// platforms and Android, this also writes metadata into the re-encoded
-  /// image.
+  /// image unless [stripMetadata] is true.
   final bool includeExif;
+
+  /// Remove embedded metadata from the output file. Forces re-encoding instead
+  /// of returning the untouched source bytes.
+  final bool stripMetadata;
+
+  /// Preserve animation frames in GIF, APNG, and animated WebP sources.
+  ///
+  /// When true (the default), passthrough copies keep every frame and
+  /// transforms that would flatten an animated source throw
+  /// `E_UNSUPPORTED_OPERATION`. Set false to allow flattening to the first
+  /// frame.
+  final bool preserveAnimation;
 
   /// Trim picked or captured videos to at most this duration.
   ///
@@ -125,35 +226,83 @@ class MediaProcessingOptions {
   const MediaProcessingOptions({
     this.maxWidth,
     this.maxHeight,
+    this.maxDimension,
+    this.fit = ImageFit.contain,
+    this.aspectRatio,
+    this.crop,
     this.quality = 0.85,
     this.format = OutputFormat.original,
     this.includeExif = false,
+    this.stripMetadata = false,
+    this.preserveAnimation = true,
     this.maxVideoDuration,
   });
 
   /// Copies bytes without resizing, re-encoding, or reading metadata.
   static const MediaProcessingOptions none = MediaProcessingOptions();
 
+  /// Effective width limit after applying [maxDimension].
+  int? get effectiveMaxWidth {
+    final dimension = maxDimension;
+    final width = maxWidth;
+    if (dimension == null) return width;
+    if (width == null) return dimension;
+    return math.min(width, dimension);
+  }
+
+  /// Effective height limit after applying [maxDimension].
+  int? get effectiveMaxHeight {
+    final dimension = maxDimension;
+    final height = maxHeight;
+    if (dimension == null) return height;
+    if (height == null) return dimension;
+    return math.min(height, dimension);
+  }
+
   /// Whether any image resizing was requested.
-  bool get resizes => maxWidth != null || maxHeight != null;
+  bool get resizes => effectiveMaxWidth != null || effectiveMaxHeight != null;
 
   /// Whether the pipeline can copy an image's source bytes without decoding.
-  bool get isPassthrough => format == OutputFormat.original && !resizes;
+  bool get isPassthrough =>
+      format == OutputFormat.original &&
+      !resizes &&
+      fit == ImageFit.contain &&
+      aspectRatio == null &&
+      crop == null &&
+      !stripMetadata;
 
   MediaProcessingOptions copyWith({
     Object? maxWidth = _unset,
     Object? maxHeight = _unset,
+    Object? maxDimension = _unset,
+    ImageFit? fit,
+    Object? aspectRatio = _unset,
+    Object? crop = _unset,
     double? quality,
     OutputFormat? format,
     bool? includeExif,
+    bool? stripMetadata,
+    bool? preserveAnimation,
     Object? maxVideoDuration = _unset,
   }) => MediaProcessingOptions(
     maxWidth: identical(maxWidth, _unset) ? this.maxWidth : maxWidth as int?,
     maxHeight:
         identical(maxHeight, _unset) ? this.maxHeight : maxHeight as int?,
+    maxDimension:
+        identical(maxDimension, _unset)
+            ? this.maxDimension
+            : maxDimension as int?,
+    fit: fit ?? this.fit,
+    aspectRatio:
+        identical(aspectRatio, _unset)
+            ? this.aspectRatio
+            : aspectRatio as double?,
+    crop: identical(crop, _unset) ? this.crop : crop as CropRect?,
     quality: quality ?? this.quality,
     format: format ?? this.format,
     includeExif: includeExif ?? this.includeExif,
+    stripMetadata: stripMetadata ?? this.stripMetadata,
+    preserveAnimation: preserveAnimation ?? this.preserveAnimation,
     maxVideoDuration:
         identical(maxVideoDuration, _unset)
             ? this.maxVideoDuration
@@ -166,26 +315,40 @@ class MediaProcessingOptions {
       other is MediaProcessingOptions &&
           other.maxWidth == maxWidth &&
           other.maxHeight == maxHeight &&
+          other.maxDimension == maxDimension &&
+          other.fit == fit &&
+          other.aspectRatio == aspectRatio &&
+          other.crop == crop &&
           other.quality == quality &&
           other.format == format &&
           other.includeExif == includeExif &&
+          other.stripMetadata == stripMetadata &&
+          other.preserveAnimation == preserveAnimation &&
           other.maxVideoDuration == maxVideoDuration;
 
   @override
   int get hashCode => Object.hash(
     maxWidth,
     maxHeight,
+    maxDimension,
+    fit,
+    aspectRatio,
+    crop,
     quality,
     format,
     includeExif,
+    stripMetadata,
+    preserveAnimation,
     maxVideoDuration,
   );
 
   @override
   String toString() =>
       'MediaProcessingOptions('
-      'maxWidth: $maxWidth, maxHeight: $maxHeight, quality: $quality, '
-      'format: ${format.name}, includeExif: $includeExif, '
+      'maxWidth: $maxWidth, maxHeight: $maxHeight, maxDimension: $maxDimension, '
+      'fit: ${fit.name}, aspectRatio: $aspectRatio, crop: $crop, '
+      'quality: $quality, format: ${format.name}, includeExif: $includeExif, '
+      'stripMetadata: $stripMetadata, preserveAnimation: $preserveAnimation, '
       'maxVideoDuration: $maxVideoDuration)';
 }
 
@@ -786,6 +949,99 @@ double? _parseRational(String input) {
   return null;
 }
 
+/// A serializable description of a [PickedAsset] that survives isolates and
+/// background workers.
+///
+/// Convert an asset with [PickedAsset.toHandle] or [PickedAssetHandle.fromAsset]
+/// and re-open it with [MediaPicker.openAssetHandle]. On native platforms the
+/// handle points at the cached file path. On Web it points at the tracked
+/// `blob:` URL, which stays resolvable while the blob is still cached or until
+/// [MediaPicker.clearCache] revokes it.
+class PickedAssetHandle {
+  static const int currentVersion = 1;
+
+  final int version;
+  final String? path;
+  final String uri;
+  final MediaKind kind;
+  final String mimeType;
+  final int width;
+  final int height;
+  final int fileSize;
+  final String fileName;
+  final int durationMs;
+  final String? assetId;
+
+  const PickedAssetHandle({
+    this.version = currentVersion,
+    this.path,
+    required this.uri,
+    required this.kind,
+    required this.mimeType,
+    required this.width,
+    required this.height,
+    required this.fileSize,
+    required this.fileName,
+    this.durationMs = 0,
+    this.assetId,
+  });
+
+  factory PickedAssetHandle.fromAsset(PickedAsset asset) => PickedAssetHandle(
+    path: asset.path,
+    uri: asset.uri,
+    kind: asset.kind,
+    mimeType: asset.mimeType,
+    width: asset.width,
+    height: asset.height,
+    fileSize: asset.fileSize,
+    fileName: asset.fileName,
+    durationMs: asset.durationMs,
+    assetId: asset.assetId,
+  );
+
+  factory PickedAssetHandle.fromJson(Map<String, dynamic> json) {
+    final version = (json['version'] as num?)?.toInt() ?? currentVersion;
+    if (version != currentVersion) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'Unsupported asset handle version $version',
+        operation: MediaPickerErrorOperation.openHandle,
+      );
+    }
+    final kind = json['kind'];
+    return PickedAssetHandle(
+      version: version,
+      path: json['path'] as String?,
+      uri: json['uri'] as String? ?? '',
+      kind: kind == 'video' ? MediaKind.video : MediaKind.image,
+      mimeType: json['mimeType'] as String? ?? 'application/octet-stream',
+      width: (json['width'] as num?)?.toInt() ?? 0,
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      fileSize: (json['fileSize'] as num?)?.toInt() ?? 0,
+      fileName: json['fileName'] as String? ?? 'asset',
+      durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
+      assetId: json['assetId'] as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'version': version,
+    if (path != null) 'path': path,
+    'uri': uri,
+    'kind': kind.name,
+    'mimeType': mimeType,
+    'width': width,
+    'height': height,
+    'fileSize': fileSize,
+    'fileName': fileName,
+    'durationMs': durationMs,
+    if (assetId != null) 'assetId': assetId,
+  };
+
+  @override
+  String toString() => 'PickedAssetHandle($fileName, $uri)';
+}
+
 /// One picked or captured file.
 ///
 /// Native platforms write the file to the app cache folder, so [path] is an
@@ -826,6 +1082,7 @@ class PickedAsset {
 
   final AssetBytesReader? _readBytes;
   final AssetChunkReader? _openRead;
+  final Future<void> Function()? _release;
 
   /// Opaque browser `Blob` or `File` behind this asset on Web, or `null` on
   /// native platforms and fake assets. Import `package:nitro_media_picker/web.dart`
@@ -851,13 +1108,32 @@ class PickedAsset {
     this.exif,
     AssetBytesReader? readBytes,
     AssetChunkReader? openRead,
+    Future<void> Function()? release,
     this.webBlob,
     this.webFile,
   }) : _readBytes = readBytes,
-       _openRead = openRead;
+       _openRead = openRead,
+       _release = release;
 
   /// Whether the asset lives in memory (web) rather than on disk.
   bool get isInMemory => path == null;
+
+  /// Serializes this asset into a transferable [PickedAssetHandle].
+  PickedAssetHandle toHandle() => PickedAssetHandle.fromAsset(this);
+
+  /// Explicitly deletes the cached file on native platforms or revokes the
+  /// blob URL on Web. Safe to call more than once.
+  ///
+  /// Assets without a backend release hook do nothing. Prefer calling this
+  /// instead of waiting for [MediaPicker.clearCache] when you are done with a
+  /// large asset.
+  Future<void> release() async {
+    final release = _release;
+    if (release != null) await release();
+  }
+
+  /// Alias for [release].
+  Future<void> dispose() => release();
 
   /// Duration for videos.
   Duration get duration => Duration(milliseconds: durationMs);
@@ -1160,7 +1436,8 @@ sealed class PickEvent {
 
 /// The picker request started.
 final class PickStarted extends PickEvent {
-  final PickMediaOptions options;
+  /// The [PickMediaOptions] or [CaptureMediaOptions] for this operation.
+  final Object options;
   const PickStarted(this.options);
 }
 
@@ -1170,12 +1447,25 @@ final class PickProgressEvent extends PickEvent {
   const PickProgressEvent(this.progress);
 }
 
-/// One picked asset, emitted in result order before [PickFinished].
+/// One picked asset, emitted as each asset becomes available or in result
+/// order before [PickFinished].
 final class PickAssetEvent extends PickEvent {
   final PickedAsset asset;
+
+  /// Sequence number. Live events use arrival order; final events use result
+  /// order.
   final int index;
+
+  /// Total assets expected, or `0` for a live event emitted before the full
+  /// result is known.
   final int total;
-  const PickAssetEvent(this.asset, this.index, this.total);
+
+  /// True when this event arrived from the platform's live asset stream while
+  /// processing was still running. Such events may arrive out of result order
+  /// and are not repeated as final [PickAssetEvent]s.
+  final bool live;
+
+  const PickAssetEvent(this.asset, this.index, this.total, {this.live = false});
 }
 
 /// The pick operation finished. [result] may be canceled when the user closed
@@ -1195,6 +1485,205 @@ final class PickFailed extends PickEvent {
   final Object error;
   final StackTrace stackTrace;
   const PickFailed(this.error, this.stackTrace);
+}
+
+/// Stable operation labels stored in [MediaPickerException.operation].
+abstract final class MediaPickerErrorOperation {
+  static const capabilities = 'capabilities';
+  static const pick = 'pick';
+  static const capture = 'capture';
+  static const process = 'process';
+  static const importMedia = 'importMedia';
+  static const saveAsset = 'saveAsset';
+  static const saveToGallery = 'saveToGallery';
+  static const thumbnail = 'thumbnail';
+  static const cache = 'cache';
+  static const cancel = 'cancel';
+  static const release = 'release';
+  static const openHandle = 'openHandle';
+  static const clipboard = 'clipboard';
+}
+
+/// One file tracked in the package cache.
+class CachedAssetInfo {
+  /// Absolute cache path on native platforms, or `null` on Web.
+  final String? path;
+
+  /// `file://` URL on native platforms or the tracked `blob:` URL on Web.
+  final String uri;
+
+  final String fileName;
+  final int sizeBytes;
+  final DateTime created;
+  final DateTime modified;
+
+  const CachedAssetInfo({
+    this.path,
+    required this.uri,
+    required this.fileName,
+    required this.sizeBytes,
+    required this.created,
+    required this.modified,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CachedAssetInfo &&
+          other.path == path &&
+          other.uri == uri &&
+          other.fileName == fileName &&
+          other.sizeBytes == sizeBytes &&
+          other.created == created &&
+          other.modified == modified;
+
+  @override
+  int get hashCode =>
+      Object.hash(path, uri, fileName, sizeBytes, created, modified);
+
+  @override
+  String toString() => 'CachedAssetInfo($fileName, $sizeBytes bytes, $uri)';
+}
+
+/// Snapshot of the package cache.
+class MediaCacheInfo {
+  final int fileCount;
+  final int totalBytes;
+  final DateTime? oldest;
+  final DateTime? newest;
+
+  const MediaCacheInfo({
+    required this.fileCount,
+    required this.totalBytes,
+    this.oldest,
+    this.newest,
+  });
+
+  static const empty = MediaCacheInfo(fileCount: 0, totalBytes: 0);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MediaCacheInfo &&
+          other.fileCount == fileCount &&
+          other.totalBytes == totalBytes &&
+          other.oldest == oldest &&
+          other.newest == newest;
+
+  @override
+  int get hashCode => Object.hash(fileCount, totalBytes, oldest, newest);
+
+  @override
+  String toString() =>
+      'MediaCacheInfo(files: $fileCount, bytes: $totalBytes, '
+      'oldest: $oldest, newest: $newest)';
+}
+
+/// Byte progress for a streaming operation.
+class TransferProgress {
+  final int completed;
+  final int total;
+  const TransferProgress({required this.completed, required this.total});
+
+  double get fraction =>
+      total <= 0 ? 0 : (completed / total).clamp(0, 1).toDouble();
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransferProgress &&
+          other.completed == completed &&
+          other.total == total;
+
+  @override
+  int get hashCode => Object.hash(completed, total);
+
+  @override
+  String toString() => 'TransferProgress($completed/$total)';
+}
+
+/// A running pick or capture with live events, its result future, and
+/// cancellation.
+class PickOperation {
+  /// The [PickMediaOptions] or [CaptureMediaOptions] passed to the operation.
+  final Object options;
+  final bool isCapture;
+  final PickCancelToken cancelToken;
+
+  /// Broadcast event stream. Emits [PickStarted], progress, assets, and a
+  /// terminal finished, canceled, or failed event.
+  final Stream<PickEvent> events;
+
+  /// Completes with the final [PickResult] or throws `E_CANCELED` or another
+  /// [MediaPickerException].
+  final Future<PickResult> result;
+
+  /// Internal constructor used by backends and the facade.
+  const PickOperation.internal({
+    required this.options,
+    required this.isCapture,
+    required this.cancelToken,
+    required this.events,
+    required this.result,
+  });
+
+  bool get isCanceled => cancelToken.isCanceled;
+
+  /// Cancels the operation. Equivalent to [PickCancelToken.cancel].
+  void cancel() => cancelToken.cancel();
+}
+
+/// A running post-processing or import with progress, result, and
+/// Dart-side cancellation.
+class ProcessingOperation {
+  final MediaSource? source;
+  final MediaProcessingOptions options;
+  final PickCancelToken cancelToken;
+
+  /// Progress stream, broadcast. Ends after [result] settles.
+  final Stream<TransferProgress> progress;
+
+  /// Completes with the processed [PickedAsset].
+  final Future<PickedAsset> result;
+
+  /// Internal constructor used by backends and the facade.
+  const ProcessingOperation.internal({
+    required this.source,
+    required this.options,
+    required this.cancelToken,
+    required this.progress,
+    required this.result,
+  });
+
+  bool get isCanceled => cancelToken.isCanceled;
+
+  /// Cancels the Dart-side wait and stops further progress events.
+  void cancel() => cancelToken.cancel();
+}
+
+/// A running streaming save with byte progress, completion, and cancellation.
+class SaveOperation {
+  final PickedAsset asset;
+
+  /// Progress stream, broadcast. Reports bytes written so far.
+  final Stream<TransferProgress> progress;
+
+  /// Completes when the save finishes, or throws `E_CANCELED` on cancel.
+  final Future<void> result;
+
+  final PickCancelToken cancelToken;
+
+  /// Internal constructor used by backends and the facade.
+  const SaveOperation.internal({
+    required this.asset,
+    required this.progress,
+    required this.result,
+    required this.cancelToken,
+  });
+
+  bool get isCanceled => cancelToken.isCanceled;
+
+  void cancel() => cancelToken.cancel();
 }
 
 /// Result of [MediaPicker.pruneCache].
@@ -1235,7 +1724,22 @@ class MediaPickerException implements Exception {
   /// The original platform exception, when this was mapped from one.
   final Object? cause;
 
-  const MediaPickerException(this.code, this.message, {this.cause});
+  /// The operation that failed, when known. One of [MediaPickerErrorOperation].
+  final String? operation;
+
+  /// Extra structured context, such as the offending path, format, or URI.
+  final Map<String, Object?>? details;
+
+  final bool? _retryable;
+
+  const MediaPickerException(
+    this.code,
+    this.message, {
+    this.cause,
+    this.operation,
+    this.details,
+    bool? isRetryable,
+  }) : _retryable = isRetryable;
 
   /// True when the platform cannot do what was asked, so retrying will not
   /// help. Check [MediaPickerCapabilities] instead of relying on this.
@@ -1245,8 +1749,38 @@ class MediaPickerException implements Exception {
       code == MediaPickerErrorCode.notImplemented ||
       code == MediaPickerErrorCode.cameraUnavailable;
 
+  /// Whether retrying the same operation may succeed later. Explicit values
+  /// passed to the constructor win; otherwise transient codes such as
+  /// `E_BUSY`, `E_PROCESSING_FAILED`, `E_PRESENTATION_FAILED`, and
+  /// `E_UNKNOWN` are retryable.
+  bool get isRetryable =>
+      _retryable ??
+      (code == MediaPickerErrorCode.busy ||
+          code == MediaPickerErrorCode.processingFailed ||
+          code == MediaPickerErrorCode.presentationFailed ||
+          code == MediaPickerErrorCode.unknown);
+
+  bool get isCanceled => code == MediaPickerErrorCode.canceled;
+  bool get isPermissionDenied => code == MediaPickerErrorCode.permissionDenied;
+
+  /// Returns a copy tagged with [operation] when it is not already set.
+  MediaPickerException withOperation(String operation) {
+    if (this.operation != null) return this;
+    return MediaPickerException(
+      code,
+      message,
+      cause: cause,
+      operation: operation,
+      details: details,
+      isRetryable: _retryable,
+    );
+  }
+
   @override
-  String toString() => 'MediaPickerException($code): $message';
+  String toString() {
+    final op = operation == null ? '' : ' [$operation]';
+    return 'MediaPickerException($code)$op: $message';
+  }
 }
 
 bool _sameKinds(List<MediaKind> a, List<MediaKind> b) {
@@ -1272,6 +1806,25 @@ MediaProcessingOptions validateProcessingOptions(MediaProcessingOptions p) {
   }
   if (p.maxHeight != null && p.maxHeight! <= 0) {
     _invalid('maxHeight must be positive when set, got ${p.maxHeight}');
+  }
+  if (p.maxDimension != null && p.maxDimension! <= 0) {
+    _invalid('maxDimension must be positive when set, got ${p.maxDimension}');
+  }
+  if (p.aspectRatio != null) {
+    final ratio = p.aspectRatio!;
+    if (ratio.isNaN || ratio.isInfinite || ratio <= 0) {
+      _invalid('aspectRatio must be a positive finite number, got $ratio');
+    }
+  }
+  final crop = p.crop;
+  if (crop != null) {
+    final values = [crop.left, crop.top, crop.right, crop.bottom];
+    if (values.any((v) => v.isNaN || v.isInfinite || v < 0 || v > 1)) {
+      _invalid('crop coordinates must be between 0 and 1, got $crop');
+    }
+    if (crop.left >= crop.right || crop.top >= crop.bottom) {
+      _invalid('crop must have left < right and top < bottom, got $crop');
+    }
   }
   if (p.maxVideoDuration != null && p.maxVideoDuration! <= Duration.zero) {
     _invalid(

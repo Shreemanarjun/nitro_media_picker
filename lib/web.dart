@@ -55,3 +55,40 @@ Future<PickedAsset> processWebBlob(
   kind: kind,
   options: options,
 );
+
+/// Reads a media item from the browser clipboard as a [WebBlobMediaSource].
+///
+/// Uses `navigator.clipboard.read()`, so it needs a secure context and a user
+/// gesture and may be denied by the browser. Returns `null` when the clipboard
+/// has no image or video item.
+Future<WebBlobMediaSource?> readWebClipboardMedia({
+  String? fileName,
+  MediaKind? kind,
+}) async {
+  final source = await MediaPicker.instance.readClipboardMedia(
+    fileName: fileName,
+    kind: kind,
+  );
+  return source is WebBlobMediaSource ? source : null;
+}
+
+/// Extracts dropped browser files from a drag-and-drop [web.DataTransfer] as
+/// sources for [MediaPicker.importMedia] or [MediaPicker.importMediaList].
+List<WebFileMediaSource> droppedWebMediaSources(web.DataTransfer transfer) {
+  final list = transfer.files;
+  final out = <WebFileMediaSource>[];
+  for (var i = 0; i < list.length; i++) {
+    final file = list.item(i);
+    if (file != null) out.add(WebFileMediaSource(file));
+  }
+  return List.unmodifiable(out);
+}
+
+/// Imports every dropped browser file in order.
+Future<List<PickedAsset>> importDroppedWebMedia(
+  web.DataTransfer transfer, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.importMediaList(
+  droppedWebMediaSources(transfer),
+  options,
+);

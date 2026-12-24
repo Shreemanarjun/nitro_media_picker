@@ -60,6 +60,13 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
     private val _onProgress = MutableSharedFlow<NativeProgress>(extraBufferCapacity = 16)
     override val onProgress: Flow<NativeProgress> = _onProgress
 
+    private val _onPickedAsset = MutableSharedFlow<PickedMedia>(extraBufferCapacity = 16)
+    override val onPickedAsset: Flow<PickedMedia> = _onPickedAsset
+
+    private fun emitPickedAsset(media: PickedMedia) {
+        _onPickedAsset.tryEmit(media)
+    }
+
     private fun emitProgress(stage: Int, completed: Int = 0, total: Int = 0) {
         _onProgress.tryEmit(
             NativeProgress(
@@ -98,9 +105,17 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 return emptyList()
             }
             emitProgress(1, 0, uris.size)
-            val media = MediaProcessor.processUris(context, uris, options) { done, total ->
-                emitProgress(1, done, total)
-            }
+            val media = MediaProcessor.processUris(
+                context,
+                uris,
+                options,
+                onProgress = { done, total ->
+                    emitProgress(1, done, total)
+                },
+                onAsset = { item ->
+                    emitPickedAsset(item)
+                },
+            )
             emitProgress(2, media.size, uris.size)
             return media
         } catch (e: Throwable) {
@@ -137,6 +152,15 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 format = options.format,
                 includeExif = options.includeExif,
                 maxVideoDurationMs = options.maxVideoDurationMs,
+                fitMode = options.fitMode,
+                aspectRatio = options.aspectRatio,
+                hasCrop = options.hasCrop,
+                cropLeft = options.cropLeft,
+                cropTop = options.cropTop,
+                cropRight = options.cropRight,
+                cropBottom = options.cropBottom,
+                stripMetadata = options.stripMetadata,
+                preserveAnimation = options.preserveAnimation,
             )
             val request = JSONObject()
                 .put("type", "capture")
@@ -162,6 +186,7 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
                 }
                 emitProgress(1, 0, 1)
                 val media = listOf(MediaProcessor.processFile(context, outFile.absolutePath, pickOptions))
+                media.forEach { item -> emitPickedAsset(item) }
                 emitProgress(2, 1, 1)
                 return media
             } finally {
@@ -188,6 +213,10 @@ class NitroMediaPickerImpl : HybridNitroMediaPickerSpec {
 
     override suspend fun clearCache(): Long {
         return MediaProcessor.clearCache(PickerCoordinator.requireContext())
+    }
+
+    override suspend fun cacheDirectory(): String {
+        return MediaProcessor.cacheDir(PickerCoordinator.requireContext()).absolutePath
     }
 
     override suspend fun pruneCache(maxAgeMs: Long, maxBytes: Long): NativeCachePruneResult {

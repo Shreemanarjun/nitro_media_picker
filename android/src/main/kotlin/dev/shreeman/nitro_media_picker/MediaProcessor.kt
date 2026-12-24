@@ -594,6 +594,72 @@ internal object MediaProcessor {
             o == ExifInterface.ORIENTATION_TRANSVERSE ||
             o == ExifInterface.ORIENTATION_ROTATE_270
 
+    /** Detects multi-frame GIF, APNG, and animated WebP sources. */
+    private fun isAnimatedImage(bytes: ByteArray, ext: String): Boolean {
+        when (ext.lowercase()) {
+            "gif" -> {
+                if (bytes.size < 13) return false
+                var offset = 13
+                if ((bytes[10].toInt() and 0x80) != 0) {
+                    offset += 3 * (1 shl ((bytes[10].toInt() and 0x07) + 1))
+                }
+                var frames = 0
+                while (offset < bytes.size) {
+                    val block = bytes[offset++].toInt() and 0xFF
+                    if (block == 0x3B) break
+                    if (block == 0x21) {
+                        if (offset >= bytes.size) break
+                        offset += 1
+                        while (offset < bytes.size) {
+                            val size = bytes[offset++].toInt() and 0xFF
+                            if (size == 0) break
+                            offset += size
+                        }
+                    } else if (block == 0x2C) {
+                        frames += 1
+                        if (frames > 1) return true
+                        if (offset + 9 > bytes.size) break
+                        val flags = bytes[offset + 8].toInt() and 0xFF
+                        offset += 9
+                        if ((flags and 0x80) != 0) {
+                            offset += 3 * (1 shl ((flags and 0x07) + 1))
+                        }
+                        offset += 1
+                        while (offset < bytes.size) {
+                            val size = bytes[offset++].toInt() and 0xFF
+                            if (size == 0) break
+                            offset += size
+                        }
+                    } else break
+                }
+                return false
+            }
+            "png" -> {
+                for (i in 0 until bytes.size - 4) {
+                    if (bytes[i] == 0x61.toByte() && bytes[i + 1] == 0x63.toByte() &&
+                        bytes[i + 2] == 0x54.toByte() && bytes[i + 3] == 0x4C.toByte()
+                    ) return true
+                }
+                return false
+            }
+            "webp" -> {
+                if (bytes.size >= 21 &&
+                    bytes[12] == 0x56.toByte() && bytes[13] == 0x50.toByte() &&
+                    bytes[14] == 0x38.toByte() && bytes[15] == 0x58.toByte()
+                ) {
+                    return (bytes[20].toInt() and 0x02) != 0
+                }
+                for (i in 12 until bytes.size - 4) {
+                    if (bytes[i] == 0x41.toByte() && bytes[i + 1] == 0x4E.toByte() &&
+                        bytes[i + 2] == 0x49.toByte() && bytes[i + 3] == 0x4D.toByte()
+                    ) return true
+                }
+                return false
+            }
+            else -> return false
+        }
+    }
+
     // MARK: - Image processing
 
     private fun processImageBytes(
@@ -618,8 +684,23 @@ internal object MediaProcessor {
         val displayedW = if (swapped) srcH else srcW
         val displayedH = if (swapped) srcW else srcH
 
+        val hasCrop = options.hasCrop
+        val hasAspect = options.aspectRatio > 0.0
         val noResize = options.maxWidth <= 0 && options.maxHeight <= 0
-        if (options.format == NativeOutputFormat.ORIGINAL && noResize) {
+        val cover =
+            options.fitMode == 1L && options.maxWidth > 0 && options.maxHeight > 0
+        val hasTransform = !noResize || hasCrop || hasAspect || cover
+        val reencode =
+            options.format != NativeOutputFormat.ORIGINAL ||
+                hasTransform ||
+                options.stripMetadata
+        if (options.preserveAnimation && reencode && isAnimatedImage(bytes, ext)) {
+            throw err(
+                "E_UNSUPPORTED_OPERATION",
+                "Animated images cannot be transformed while preserveAnimation is true; set preserveAnimation: false to flatten the animation",
+            )
+        }
+        if (!reencode) {
             val dest = uniqueFile(context, ext)
             try {
                 dest.writeBytes(bytes)
@@ -642,17 +723,61 @@ internal object MediaProcessor {
             )
         }
 
+        // Normalized crop rectangle in displayed (orientation-applied) space.
+        var cropLeft = 0.0
+        var cropTop = 0.0
+        var cropRight = 1.0
+        var cropBottom = 1.0
+        if (hasCrop) {
+            cropLeft = options.cropLeft.coerceIn(0.0, 1.0)
+            cropTop = options.cropTop.coerceIn(0.0, 1.0)
+            cropRight = options.cropRight.coerceIn(0.0, 1.0)
+            cropBottom = options.cropBottom.coerceIn(0.0, 1.0)
+        }
+        fun centerCropToRatio(ratio: Double) {
+            val w = cropRight - cropLeft
+            val h = cropBottom - cropTop
+            if (w <= 0.0 || h <= 0.0 || ratio <= 0.0) return
+            val current = (w * displayedW) / (h * displayedH)
+            if (current > ratio) {
+                val newW = h * displayedH * ratio / displayedW
+                val dx = (w - newW) / 2.0
+                cropLeft += dx
+                cropRight -= dx
+            } else if (current < ratio) {
+                val newH = w * displayedW / ratio / displayedH
+                val dy = (h - newH) / 2.0
+                cropTop += dy
+                cropBottom -= dy
+            }
+        }
+        if (hasAspect) centerCropToRatio(options.aspectRatio)
+        if (cover) centerCropToRatio(options.maxWidth.toDouble() / options.maxHeight.toDouble())
+
+        val cropPxW = ((cropRight - cropLeft) * displayedW).coerceAtLeast(1.0)
+        val cropPxH = ((cropBottom - cropTop) * displayedH).coerceAtLeast(1.0)
         var scale = 1.0
-        if (options.maxWidth > 0 && displayedW > options.maxWidth) {
-            scale = min(scale, options.maxWidth.toDouble() / displayedW.toDouble())
+        if (cover) {
+            scale = max(
+                options.maxWidth.toDouble() / cropPxW,
+                options.maxHeight.toDouble() / cropPxH,
+            )
+        } else {
+            if (options.maxWidth > 0 && cropPxW > options.maxWidth) {
+                scale = min(scale, options.maxWidth.toDouble() / cropPxW)
+            }
+            if (options.maxHeight > 0 && cropPxH > options.maxHeight) {
+                scale = min(scale, options.maxHeight.toDouble() / cropPxH)
+            }
         }
-        if (options.maxHeight > 0 && displayedH > options.maxHeight) {
-            scale = min(scale, options.maxHeight.toDouble() / displayedH.toDouble())
-        }
-        val targetW = max(1, (displayedW * scale).roundToInt())
-        val targetH = max(1, (displayedH * scale).roundToInt())
-        val desiredRawW = if (swapped) targetH else targetW
-        val desiredRawH = if (swapped) targetW else targetH
+        if (scale > 1.0) scale = 1.0
+        val targetW = max(1, (cropPxW * scale).roundToInt())
+        val targetH = max(1, (cropPxH * scale).roundToInt())
+        val rawScale = targetW.toDouble() / cropPxW
+        val desiredRawDisplayW = (displayedW * rawScale).roundToInt().coerceAtLeast(targetW)
+        val desiredRawDisplayH = (displayedH * rawScale).roundToInt().coerceAtLeast(targetH)
+        val desiredRawW = if (swapped) desiredRawDisplayH else desiredRawDisplayW
+        val desiredRawH = if (swapped) desiredRawDisplayW else desiredRawDisplayH
 
         // Sub-sample while decoding so large photos never allocate a full-size
         // bitmap; then apply orientation and exact target scaling once.
@@ -686,15 +811,33 @@ internal object MediaProcessor {
                     oriented = rotated
                 }
             }
+            // Apply the normalized crop rectangle to the decoded bitmap.
+            var cropped: Bitmap = oriented
+            val decW = oriented.width.toLong()
+            val decH = oriented.height.toLong()
+            val cx = (cropLeft * decW).roundToInt().coerceIn(0, (decW - 1).toInt())
+            val cy = (cropTop * decH).roundToInt().coerceIn(0, (decH - 1).toInt())
+            val ex = (cropRight * decW).roundToInt().coerceIn(cx + 1, decW.toInt())
+            val ey = (cropBottom * decH).roundToInt().coerceIn(cy + 1, decH.toInt())
+            val cw = ex - cx
+            val ch = ey - cy
+            if (cx != 0 || cy != 0 || cw != decW.toInt() || ch != decH.toInt()) {
+                val sub = Bitmap.createBitmap(oriented, cx, cy, cw, ch)
+                if (sub !== oriented) {
+                    oriented.recycle()
+                    oriented = sub
+                    cropped = sub
+                }
+            }
             // Never upscale: if the memory budget forced extra sub-sampling
             // the decoded bitmap is already smaller than the requested target.
-            val outTargetW = min(targetW.toLong(), oriented.width.toLong()).toInt().coerceAtLeast(1)
-            val outTargetH = min(targetH.toLong(), oriented.height.toLong()).toInt().coerceAtLeast(1)
-            var scaledBitmap: Bitmap = oriented
-            if (oriented.width != outTargetW || oriented.height != outTargetH) {
-                val created = Bitmap.createScaledBitmap(oriented, outTargetW, outTargetH, true)
-                if (created !== oriented) {
-                    oriented.recycle()
+            val outTargetW = min(targetW.toLong(), cropped.width.toLong()).toInt().coerceAtLeast(1)
+            val outTargetH = min(targetH.toLong(), cropped.height.toLong()).toInt().coerceAtLeast(1)
+            var scaledBitmap: Bitmap = cropped
+            if (cropped.width != outTargetW || cropped.height != outTargetH) {
+                val created = Bitmap.createScaledBitmap(cropped, outTargetW, outTargetH, true)
+                if (created !== cropped) {
+                    cropped.recycle()
                 }
                 scaledBitmap = created
                 oriented = created
@@ -739,7 +882,7 @@ internal object MediaProcessor {
             }
             val outW = scaledBitmap.width.toLong()
             val outH = scaledBitmap.height.toLong()
-            if (options.includeExif && !outIsPng && !outIsWebp) {
+            if (options.includeExif && !options.stripMetadata && !outIsPng && !outIsWebp) {
                 try {
                     copyExifToJpeg(bytes, dest, outW, outH)
                 } catch (_: Exception) {
@@ -889,6 +1032,7 @@ internal object MediaProcessor {
         uris: List<Uri>,
         options: NativePickerOptions,
         onProgress: ((Int, Int) -> Unit)? = null,
+        onAsset: ((PickedMedia) -> Unit)? = null,
     ): List<PickedMedia> =
         coroutineScope {
             val semaphore = Semaphore(3)
@@ -897,6 +1041,7 @@ internal object MediaProcessor {
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         val media = processUri(context, uri, options)
+                        onAsset?.invoke(media)
                         onProgress?.invoke(done.incrementAndGet(), uris.size)
                         media
                     }
@@ -916,6 +1061,15 @@ internal object MediaProcessor {
         .put("format", options.format.name)
         .put("includeExif", options.includeExif)
         .put("maxVideoDurationMs", options.maxVideoDurationMs)
+        .put("fitMode", options.fitMode)
+        .put("aspectRatio", options.aspectRatio)
+        .put("hasCrop", options.hasCrop)
+        .put("cropLeft", options.cropLeft)
+        .put("cropTop", options.cropTop)
+        .put("cropRight", options.cropRight)
+        .put("cropBottom", options.cropBottom)
+        .put("stripMetadata", options.stripMetadata)
+        .put("preserveAnimation", options.preserveAnimation)
 
     fun optionsFromJson(json: JSONObject): NativePickerOptions = NativePickerOptions(
         allowImages = json.optBoolean("allowImages", true),
@@ -932,6 +1086,15 @@ internal object MediaProcessor {
         },
         includeExif = json.optBoolean("includeExif", false),
         maxVideoDurationMs = json.optLong("maxVideoDurationMs", 0),
+        fitMode = json.optLong("fitMode", 0),
+        aspectRatio = json.optDouble("aspectRatio", 0.0),
+        hasCrop = json.optBoolean("hasCrop", false),
+        cropLeft = json.optDouble("cropLeft", 0.0),
+        cropTop = json.optDouble("cropTop", 0.0),
+        cropRight = json.optDouble("cropRight", 1.0),
+        cropBottom = json.optDouble("cropBottom", 1.0),
+        stripMetadata = json.optBoolean("stripMetadata", false),
+        preserveAnimation = json.optBoolean("preserveAnimation", true),
     )
 
     fun pickedToJson(media: PickedMedia): JSONObject = JSONObject()

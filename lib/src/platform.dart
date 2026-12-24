@@ -85,10 +85,54 @@ abstract interface class MediaPickerPlatform {
 }
 
 /// Optional capability for platforms that accept extra [MediaSource] types
-/// beyond [PathMediaSource], [UriMediaSource], and [BytesMediaSource].
+/// beyond [PathMediaSource], [UriMediaSource], [BytesMediaSource], and
+/// [ClipboardMediaSource].
 abstract interface class MediaSourceProcessor {
   Future<PickedAsset> processMediaSource(
     MediaSource source,
     MediaProcessingOptions options,
   );
+}
+
+/// Optional capability for re-opening a serialized [PickedAssetHandle] without
+/// keeping the original Dart object alive.
+abstract interface class AssetHandleResolver {
+  Future<PickedAsset> openAssetHandle(PickedAssetHandle handle);
+}
+
+/// Optional capability for inspecting the package cache without deleting it.
+abstract interface class CacheInspector {
+  Future<MediaCacheInfo> cacheInfo();
+  Future<List<CachedAssetInfo>> listCachedAssets();
+}
+
+/// Optional capability for streaming an asset to disk with progress and
+/// cancellation. Native platforms implement a chunked file copy; Web reports
+/// progress around the browser download anchor.
+abstract interface class StreamingAssetSaver {
+  Future<void> saveAssetStream(
+    PickedAsset asset, {
+    String? path,
+    required int chunkSize,
+    required void Function(int completed, int total) onProgress,
+    required PickCancelToken cancelToken,
+  });
+}
+
+/// Optional capability for platforms that emit processed assets as soon as
+/// each pick or capture item finishes, before the full result is returned.
+abstract interface class PickedAssetStreamer {
+  Stream<PickedAsset> get pickedAssets;
+}
+
+/// Optional capability for reading a media source from the system clipboard.
+abstract interface class MediaClipboardReader {
+  Future<MediaSource?> readClipboardMedia({String? fileName, MediaKind? kind});
+}
+
+/// Optional capability for resolving an asset release callback from a platform
+/// that tracks cache ownership separately from bytes. The built-in backends
+/// attach release callbacks to assets directly.
+abstract interface class AssetReleaser {
+  Future<void> releaseAsset(PickedAsset asset);
 }

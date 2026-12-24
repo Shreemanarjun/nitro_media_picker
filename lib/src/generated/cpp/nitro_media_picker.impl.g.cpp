@@ -93,6 +93,15 @@ public:
         throw std::runtime_error("Not implemented: clearCache");
     }
 
+    void cacheDirectory(NitroError* _nitro_err, int64_t dartPort) override {
+        // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
+        // TODO: post result via Dart_PostCObject_DL(dartPort, ...)
+        // Nullable result? Post EITHER Dart_CObject_kNull OR kInt64 with
+        // value 0 — both decode to Dart null. Non-nullable results must
+        // always post a real encoded value.
+        throw std::runtime_error("Not implemented: cacheDirectory");
+    }
+
     void pruneCache(int64_t maxAgeMs, int64_t maxBytes, NitroError* _nitro_err, int64_t dartPort) override {
         // TODO: on error, populate _nitro_err (hasError/name/message via strdup) before posting.
         // TODO: post result via Dart_PostCObject_DL(dartPort, ...)
@@ -156,6 +165,7 @@ public:
     // Example — start emitting from a background thread:
     //
     //   std::thread([this]{ emit_onProgress(/* NitroCppBuffer value */); }).detach();
+    //   std::thread([this]{ emit_onPickedAsset(/* NitroCppBuffer value */); }).detach();
 };
 
 // ── Registration ─────────────────────────────────────────────────────────────

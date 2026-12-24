@@ -34,12 +34,21 @@ NativePickerOptions _pickerOptions(PickMediaOptions o) {
     allowVideos: o.allowsVideos,
     selectionLimit: o.selectionLimit ?? 0,
     orderedSelection: o.orderedSelection,
-    maxWidth: p.maxWidth ?? 0,
-    maxHeight: p.maxHeight ?? 0,
+    maxWidth: p.effectiveMaxWidth ?? 0,
+    maxHeight: p.effectiveMaxHeight ?? 0,
     quality: p.quality,
     format: _format(p.format),
     includeExif: p.includeExif,
     maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
+    fitMode: p.fit == ImageFit.cover ? 1 : 0,
+    aspectRatio: p.aspectRatio ?? 0,
+    hasCrop: p.crop != null,
+    cropLeft: p.crop?.left ?? 0,
+    cropTop: p.crop?.top ?? 0,
+    cropRight: p.crop?.right ?? 1,
+    cropBottom: p.crop?.bottom ?? 1,
+    stripMetadata: p.stripMetadata,
+    preserveAnimation: p.preserveAnimation,
   );
 }
 
@@ -51,12 +60,21 @@ NativePickerOptions _processingOptions(
   allowVideos: kind == MediaKind.video,
   selectionLimit: 1,
   orderedSelection: false,
-  maxWidth: p.maxWidth ?? 0,
-  maxHeight: p.maxHeight ?? 0,
+  maxWidth: p.effectiveMaxWidth ?? 0,
+  maxHeight: p.effectiveMaxHeight ?? 0,
   quality: p.quality,
   format: _format(p.format),
   includeExif: p.includeExif,
   maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
+  fitMode: p.fit == ImageFit.cover ? 1 : 0,
+  aspectRatio: p.aspectRatio ?? 0,
+  hasCrop: p.crop != null,
+  cropLeft: p.crop?.left ?? 0,
+  cropTop: p.crop?.top ?? 0,
+  cropRight: p.crop?.right ?? 1,
+  cropBottom: p.crop?.bottom ?? 1,
+  stripMetadata: p.stripMetadata,
+  preserveAnimation: p.preserveAnimation,
 );
 
 NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
@@ -65,12 +83,21 @@ NativeCaptureOptions _captureOptions(CaptureMediaOptions o) {
     kind: _kind(o.kind),
     camera: _camera(o.camera),
     maxDurationSeconds: o.maxDuration?.inSeconds ?? 0,
-    maxWidth: p.maxWidth ?? 0,
-    maxHeight: p.maxHeight ?? 0,
+    maxWidth: p.effectiveMaxWidth ?? 0,
+    maxHeight: p.effectiveMaxHeight ?? 0,
     quality: p.quality,
     format: _format(p.format),
     includeExif: p.includeExif,
     maxVideoDurationMs: p.maxVideoDuration?.inMilliseconds ?? 0,
+    fitMode: p.fit == ImageFit.cover ? 1 : 0,
+    aspectRatio: p.aspectRatio ?? 0,
+    hasCrop: p.crop != null,
+    cropLeft: p.crop?.left ?? 0,
+    cropTop: p.crop?.top ?? 0,
+    cropRight: p.crop?.right ?? 1,
+    cropBottom: p.crop?.bottom ?? 1,
+    stripMetadata: p.stripMetadata,
+    preserveAnimation: p.preserveAnimation,
   );
 }
 
@@ -152,6 +179,16 @@ PickedAsset _asset(PickedMedia m) {
             ? null
             : ({int? start, int? end, required int chunkSize}) =>
                 _fileChunks(file, start: start, end: end),
+    release:
+        file == null
+            ? null
+            : () async {
+              try {
+                if (await file.exists()) await file.delete();
+              } on FileSystemException {
+                // Releasing an already-deleted asset is a no-op.
+              }
+            },
   );
 }
 
@@ -191,7 +228,13 @@ String _pathFromUri(String uri) {
   );
 }
 
-class NativeMediaPickerPlatform implements MediaPickerPlatform {
+class NativeMediaPickerPlatform
+    implements
+        MediaPickerPlatform,
+        AssetHandleResolver,
+        CacheInspector,
+        StreamingAssetSaver,
+        PickedAssetStreamer {
   const NativeMediaPickerPlatform();
 
   @override
@@ -257,6 +300,94 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
       _guard(() => NitroMediaPicker.instance.clearCache());
 
   @override
+  Future<MediaCacheInfo> cacheInfo() async {
+    final assets = await listCachedAssets();
+    if (assets.isEmpty) return MediaCacheInfo.empty;
+    return MediaCacheInfo(
+      fileCount: assets.length,
+      totalBytes: assets.fold<int>(0, (sum, a) => sum + a.sizeBytes),
+      oldest: assets.first.modified,
+      newest: assets.last.modified,
+    );
+  }
+
+  @override
+  Future<List<CachedAssetInfo>> listCachedAssets() => _guard(() async {
+    final dirPath = await NitroMediaPicker.instance.cacheDirectory();
+    if (dirPath.isEmpty) return const <CachedAssetInfo>[];
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return const <CachedAssetInfo>[];
+    final out = <CachedAssetInfo>[];
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      try {
+        final stat = await entity.stat();
+        final path = entity.path;
+        out.add(
+          CachedAssetInfo(
+            path: path,
+            uri: Uri.file(path).toString(),
+            fileName: path.split(Platform.pathSeparator).last,
+            sizeBytes: stat.size,
+            created: stat.modified,
+            modified: stat.modified,
+          ),
+        );
+      } on FileSystemException {
+        // A file pruned while listing is skipped.
+      }
+    }
+    out.sort((a, b) => a.modified.compareTo(b.modified));
+    return out;
+  });
+
+  @override
+  Future<PickedAsset> openAssetHandle(PickedAssetHandle handle) =>
+      _guard(() async {
+        final path = handle.path;
+        if (path == null || path.isEmpty) {
+          throw MediaPickerException(
+            MediaPickerErrorCode.unsupportedOperation,
+            'Native asset handles need a cached file path',
+            operation: MediaPickerErrorOperation.openHandle,
+            details: {'uri': handle.uri},
+          );
+        }
+        final file = File(path);
+        if (!await file.exists()) {
+          throw MediaPickerException(
+            MediaPickerErrorCode.processingFailed,
+            'The cached asset file no longer exists',
+            operation: MediaPickerErrorOperation.openHandle,
+            details: {'path': path},
+          );
+        }
+        return PickedAsset(
+          path: path,
+          uri: handle.uri,
+          kind: handle.kind,
+          mimeType: handle.mimeType,
+          width: handle.width,
+          height: handle.height,
+          fileSize: handle.fileSize,
+          fileName: handle.fileName,
+          durationMs: handle.durationMs,
+          assetId: handle.assetId,
+          readBytes: file.readAsBytes,
+          openRead:
+              ({int? start, int? end, required int chunkSize}) =>
+                  _fileChunks(file, start: start, end: end),
+          release: () async {
+            try {
+              if (await file.exists()) await file.delete();
+            } on FileSystemException {
+              // Already gone.
+            }
+          },
+        );
+      });
+
+  @override
   Future<CachePruneResult> pruneCache({Duration? maxAge, int? maxBytes}) =>
       _guard(() async {
         final result = await NitroMediaPicker.instance.pruneCache(
@@ -297,6 +428,10 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
       );
 
   @override
+  Stream<PickedAsset> get pickedAssets =>
+      NitroMediaPicker.instance.onPickedAsset().map(_asset);
+
+  @override
   Future<void> deleteAsset(PickedAsset asset) async {
     final path = asset.path;
     if (path == null) return;
@@ -334,6 +469,91 @@ class NativeMediaPickerPlatform implements MediaPickerPlatform {
     if (src.absolute.path == dest.absolute.path) return;
     await dest.parent.create(recursive: true);
     await src.copy(path);
+  }
+
+  @override
+  Future<void> saveAssetStream(
+    PickedAsset asset, {
+    String? path,
+    required int chunkSize,
+    required void Function(int completed, int total) onProgress,
+    required PickCancelToken cancelToken,
+  }) async {
+    if (path == null || path.isEmpty) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'path is required to save an asset on native platforms',
+        operation: MediaPickerErrorOperation.saveAsset,
+      );
+    }
+    if (chunkSize <= 0) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'chunkSize must be greater than zero',
+        operation: MediaPickerErrorOperation.saveAsset,
+      );
+    }
+    if (cancelToken.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The save was canceled before it started',
+        operation: MediaPickerErrorOperation.saveAsset,
+      );
+    }
+    final dest = File(path);
+    final source = asset.path;
+    if (source != null && File(source).absolute.path == dest.absolute.path) {
+      onProgress(asset.fileSize, asset.fileSize);
+      return;
+    }
+    await dest.parent.create(recursive: true);
+    final temp = File(
+      '$path.part.$pid.${DateTime.now().microsecondsSinceEpoch}',
+    );
+    final raf = await temp.open(mode: FileMode.writeOnly);
+    var written = 0;
+    final total = asset.fileSize;
+    try {
+      onProgress(0, total);
+      await for (final chunk in asset.openRead(chunkSize: chunkSize)) {
+        if (cancelToken.isCanceled) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'The save was canceled',
+            operation: MediaPickerErrorOperation.saveAsset,
+          );
+        }
+        await raf.writeFrom(chunk);
+        written += chunk.length;
+        onProgress(written, total);
+      }
+      await raf.flush();
+      await raf.close();
+      if (cancelToken.isCanceled) {
+        throw const MediaPickerException(
+          MediaPickerErrorCode.canceled,
+          'The save was canceled',
+          operation: MediaPickerErrorOperation.saveAsset,
+        );
+      }
+      if (await dest.exists()) await dest.delete();
+      await temp.rename(dest.path);
+    } catch (e) {
+      try {
+        await raf.close();
+      } catch (_) {}
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      if (e is MediaPickerException) rethrow;
+      throw MediaPickerException(
+        MediaPickerErrorCode.processingFailed,
+        'Could not save asset: $e',
+        cause: e,
+        operation: MediaPickerErrorOperation.saveAsset,
+        details: {'path': path},
+      );
+    }
   }
 
   @override

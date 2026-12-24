@@ -281,11 +281,57 @@ enum MPImageProcessor {
 
         let maxW = options.maxWidth
         let maxH = options.maxHeight
-        let noResize = maxW <= 0 && maxH <= 0
+        var cropLeft = options.hasCrop ? max(0.0, min(1.0, options.cropLeft)) : 0.0
+        var cropTop = options.hasCrop ? max(0.0, min(1.0, options.cropTop)) : 0.0
+        var cropRight = options.hasCrop ? max(0.0, min(1.0, options.cropRight)) : 1.0
+        var cropBottom = options.hasCrop ? max(0.0, min(1.0, options.cropBottom)) : 1.0
+        let dispW = Double(max(displayedWidth, 1))
+        let dispH = Double(max(displayedHeight, 1))
+        func centerCropToRatio(_ ratio: Double) {
+            guard ratio > 0 else { return }
+            let w = cropRight - cropLeft
+            let h = cropBottom - cropTop
+            let current = (w * dispW) / (h * dispH)
+            if current > ratio {
+                let newW = h * dispH * ratio / dispW
+                let dx = (w - newW) / 2.0
+                cropLeft += dx
+                cropRight -= dx
+            } else if current < ratio {
+                let newH = w * dispW / ratio / dispH
+                let dy = (h - newH) / 2.0
+                cropTop += dy
+                cropBottom -= dy
+            }
+        }
+        if options.aspectRatio > 0 { centerCropToRatio(options.aspectRatio) }
+        let cover = options.fitMode == 1 && maxW > 0 && maxH > 0
+        if cover { centerCropToRatio(Double(maxW) / Double(maxH)) }
 
-        // Fast path: keep the original file untouched unless a resize or
-        // format conversion was requested.
-        if options.format == .original && noResize {
+        let cropPxW = max(1.0, (cropRight - cropLeft) * dispW)
+        let cropPxH = max(1.0, (cropBottom - cropTop) * dispH)
+        var scale = 1.0
+        if cover {
+            scale = max(Double(maxW) / cropPxW, Double(maxH) / cropPxH)
+        } else {
+            if maxW > 0 && cropPxW > Double(maxW) {
+                scale = min(scale, Double(maxW) / cropPxW)
+            }
+            if maxH > 0 && cropPxH > Double(maxH) {
+                scale = min(scale, Double(maxH) / cropPxH)
+            }
+        }
+        if scale > 1.0 { scale = 1.0 }
+        let displayTargetW = max(1, Int64((cropPxW * scale).rounded()))
+        let displayTargetH = max(1, Int64((cropPxH * scale).rounded()))
+        let fullCrop = cropLeft <= 0 && cropTop <= 0 && cropRight >= 1 && cropBottom >= 1
+        let needsReencode = options.format != .original || !fullCrop
+            || displayTargetW != displayedWidth || displayTargetH != displayedHeight
+            || options.stripMetadata
+
+        // Fast path: keep the original file untouched unless a resize,
+        // crop/re-encode, or metadata stripping was requested.
+        if !needsReencode {
             let dest = try MPCache.uniqueURL(extension: sourceExt)
             do {
                 if let sourceURL = sourceURL {
@@ -313,25 +359,58 @@ enum MPImageProcessor {
             )
         }
 
-        // Compute the displayed target box, never scaling up.
-        var scale = 1.0
-        if maxW > 0 && displayedWidth > maxW {
-            scale = min(scale, Double(maxW) / Double(displayedWidth))
+        if options.preserveAnimation && CGImageSourceGetCount(source) > 1 {
+            throw MPErrors.make(
+                "E_UNSUPPORTED_OPERATION",
+                "Animated images cannot be transformed while preserveAnimation is true; set preserveAnimation: false to flatten the animation"
+            )
         }
-        if maxH > 0 && displayedHeight > maxH {
-            scale = min(scale, Double(maxH) / Double(displayedHeight))
-        }
-        let targetW = max(1, Int64((Double(max(displayedWidth, 1)) * scale).rounded()))
-        let targetH = max(1, Int64((Double(max(displayedHeight, 1)) * scale).rounded()))
 
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(targetW, targetH),
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-            throw MPErrors.make("E_PROCESSING_FAILED", "Could not decode image for processing")
+        // Decode oriented pixels. Use the thumbnail path when no crop is
+        // requested so ImageIO can still downsample while decoding.
+        let cgImage: CGImage
+        if fullCrop {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(displayTargetW, displayTargetH),
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not decode image for processing")
+            }
+            cgImage = decoded
+        } else {
+            let fullOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(displayedWidth, displayedHeight, 1),
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, fullOptions as CFDictionary) else {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not decode image for processing")
+            }
+            let decW = Double(decoded.width)
+            let decH = Double(decoded.height)
+            let sx = Int((cropLeft * decW).rounded())
+            let sy = Int((cropTop * decH).rounded())
+            let ex = Int((cropRight * decW).rounded())
+            let ey = Int((cropBottom * decH).rounded())
+            let cw = max(1, min(decoded.width - sx, ex - sx))
+            let ch = max(1, min(decoded.height - sy, ey - sy))
+            guard let cropped = decoded.cropping(to: CGRect(x: sx, y: sy, width: cw, height: ch)) else {
+                throw MPErrors.make("E_PROCESSING_FAILED", "Could not crop image")
+            }
+            cgImage = cropped
+        }
+
+        let targetW = Int(min(displayTargetW, Int64(cgImage.width)))
+        let targetH = Int(min(displayTargetH, Int64(cgImage.height)))
+        let outputImage: CGImage
+        if cgImage.width == targetW && cgImage.height == targetH {
+            outputImage = cgImage
+        } else {
+            outputImage = try scaleImage(cgImage, width: targetW, height: targetH)
         }
 
         // Resolve output format: original keeps JPEG/PNG/HEIC when resizing,
@@ -368,17 +447,17 @@ enum MPImageProcessor {
         if outUTI != "public.png" {
             writeProps[kCGImageDestinationLossyCompressionQuality] = max(0.0, min(1.0, options.quality))
         }
-        if options.includeExif {
+        if options.includeExif && !options.stripMetadata {
             // Keep original metadata groups, but the pixels are already
             // orientation-correct, so the written file is upright.
             for (key, value) in rawProps {
                 writeProps[key] = value
             }
             writeProps[kCGImagePropertyOrientation] = 1
-            writeProps[kCGImagePropertyPixelWidth] = cgImage.width
-            writeProps[kCGImagePropertyPixelHeight] = cgImage.height
+            writeProps[kCGImagePropertyPixelWidth] = outputImage.width
+            writeProps[kCGImagePropertyPixelHeight] = outputImage.height
         }
-        CGImageDestinationAddImage(destination, cgImage, writeProps.isEmpty ? nil : writeProps as CFDictionary)
+        CGImageDestinationAddImage(destination, outputImage, writeProps.isEmpty ? nil : writeProps as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw MPErrors.make("E_PROCESSING_FAILED", "Could not encode image as \(outExt)")
         }
@@ -389,14 +468,37 @@ enum MPImageProcessor {
             uri: dest.absoluteString,
             kind: .image,
             mimeType: outMime,
-            width: Int64(cgImage.width),
-            height: Int64(cgImage.height),
+            width: Int64(outputImage.width),
+            height: Int64(outputImage.height),
             fileSize: MPCache.fileSize(dest),
             fileName: dest.lastPathComponent,
             durationMs: 0,
             assetId: assetId,
             exifJson: exifJson
         )
+    }
+
+    private static func scaleImage(_ image: CGImage, width: Int, height: Int) throws -> CGImage {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not create scaling context")
+        }
+        context.interpolationQuality = .high
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let scaled = context.makeImage() else {
+            throw MPErrors.make("E_PROCESSING_FAILED", "Could not scale image")
+        }
+        return scaled
     }
 
     // MARK: - Metadata helpers
@@ -613,6 +715,7 @@ func mpProcessConcurrently<Item>(
     _ items: [Item],
     maxConcurrent: Int = 3,
     onProgress: ((Int, Int) -> Void)? = nil,
+    onAsset: ((PickedMedia) -> Void)? = nil,
     _ work: @escaping (Item) async throws -> PickedMedia
 ) async throws -> [PickedMedia] {
     guard !items.isEmpty else { return [] }
@@ -632,6 +735,7 @@ func mpProcessConcurrently<Item>(
             }
             for try await (index, media) in group {
                 results[index] = media
+                onAsset?(media)
                 completed += 1
                 onProgress?(completed, items.count)
             }

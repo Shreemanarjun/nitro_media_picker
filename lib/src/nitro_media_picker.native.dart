@@ -71,6 +71,25 @@ class NativePickerOptions {
   /// keeps the full duration.
   final int maxVideoDurationMs;
 
+  /// `0` contain, `1` cover.
+  final int fitMode;
+
+  /// Center-crop to this width divided by height. `0` means no aspect crop.
+  final double aspectRatio;
+
+  /// Normalized crop rectangle; ignored when [hasCrop] is false.
+  final bool hasCrop;
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+
+  /// Re-encode instead of copying source bytes, dropping embedded metadata.
+  final bool stripMetadata;
+
+  /// Reject transforms that would flatten animated sources.
+  final bool preserveAnimation;
+
   const NativePickerOptions({
     required this.allowImages,
     required this.allowVideos,
@@ -82,6 +101,15 @@ class NativePickerOptions {
     required this.format,
     required this.includeExif,
     required this.maxVideoDurationMs,
+    required this.fitMode,
+    required this.aspectRatio,
+    required this.hasCrop,
+    required this.cropLeft,
+    required this.cropTop,
+    required this.cropRight,
+    required this.cropBottom,
+    required this.stripMetadata,
+    required this.preserveAnimation,
   });
 }
 
@@ -100,6 +128,17 @@ class NativeCaptureOptions {
   /// full duration.
   final int maxVideoDurationMs;
 
+  /// `0` contain, `1` cover.
+  final int fitMode;
+  final double aspectRatio;
+  final bool hasCrop;
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+  final bool stripMetadata;
+  final bool preserveAnimation;
+
   const NativeCaptureOptions({
     required this.kind,
     required this.camera,
@@ -110,6 +149,15 @@ class NativeCaptureOptions {
     required this.format,
     required this.includeExif,
     required this.maxVideoDurationMs,
+    required this.fitMode,
+    required this.aspectRatio,
+    required this.hasCrop,
+    required this.cropLeft,
+    required this.cropTop,
+    required this.cropRight,
+    required this.cropBottom,
+    required this.stripMetadata,
+    required this.preserveAnimation,
   });
 }
 
@@ -215,6 +263,10 @@ abstract class NitroMediaPicker extends HybridObject {
   @nitroNativeAsync
   Future<int> clearCache();
 
+  /// Absolute path of the cache folder used for picked and processed files.
+  @nitroNativeAsync
+  Future<String> cacheDirectory();
+
   /// Removes cached files older than [maxAgeMs] and then the oldest remaining
   /// files until the cache is at most [maxBytes] bytes. Pass 0 to skip a limit.
   @nitroNativeAsync
@@ -232,6 +284,10 @@ abstract class NitroMediaPicker extends HybridObject {
   /// Emits progress for the current or last pick or capture.
   @NitroStream(backpressure: Backpressure.dropLatest)
   Stream<NativeProgress> onProgress();
+
+  /// Emits each processed asset as soon as a pick or capture produces it.
+  @NitroStream(backpressure: Backpressure.dropLatest)
+  Stream<PickedMedia> onPickedAsset();
 
   /// Writes a JPEG thumbnail of the video at [path] at [timeMs]. The timestamp
   /// is clamped to the video duration. The thumbnail is at most [maxDimension]

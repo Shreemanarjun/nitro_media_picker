@@ -21,10 +21,19 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
     private let busy = MPBusyLock()
     private var activeCamera: MacCameraController?
     private let progressSubject = PassthroughSubject<NativeProgress, Never>()
+    private let assetSubject = PassthroughSubject<PickedMedia, Never>()
     private var activeCancel: (() -> Void)?
 
     public var onProgress: AnyPublisher<NativeProgress, Never> {
         progressSubject.eraseToAnyPublisher()
+    }
+
+    public var onPickedAsset: AnyPublisher<PickedMedia, Never> {
+        assetSubject.eraseToAnyPublisher()
+    }
+
+    private func emitPickedAsset(_ media: PickedMedia) {
+        assetSubject.send(media)
     }
 
     private func emitProgress(_ stage: Int64, _ completed: Int64 = 0, _ total: Int64 = 0) {
@@ -130,6 +139,9 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             selected,
             onProgress: { [weak self] done, total in
                 self?.emitProgress(1, Int64(done), Int64(total))
+            },
+            onAsset: { [weak self] media in
+                self?.emitPickedAsset(media)
             }
         ) { url in
             let scoped = url.startAccessingSecurityScopedResource()
@@ -161,6 +173,7 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
         emitProgress(0)
         do {
             let media = try await captureMediaImpl(options: options)
+            for item in media { emitPickedAsset(item) }
             if media.isEmpty {
                 emitProgress(3)
             } else {
@@ -232,7 +245,16 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
             quality: options.quality,
             format: options.format,
             includeExif: options.includeExif,
-            maxVideoDurationMs: options.maxVideoDurationMs
+            maxVideoDurationMs: options.maxVideoDurationMs,
+            fitMode: options.fitMode,
+            aspectRatio: options.aspectRatio,
+            hasCrop: options.hasCrop,
+            cropLeft: options.cropLeft,
+            cropTop: options.cropTop,
+            cropRight: options.cropRight,
+            cropBottom: options.cropBottom,
+            stripMetadata: options.stripMetadata,
+            preserveAnimation: options.preserveAnimation
         )
         if options.kind == .video {
             let media = try await MPVideoProcessor.copyAndInspect(
@@ -256,6 +278,10 @@ public class NitroMediaPickerImpl: NSObject, HybridNitroMediaPickerProtocol, Nit
 
     public func clearCache() async throws -> Int64 {
         return try MPCache.clear()
+    }
+
+    public func cacheDirectory() async throws -> String {
+        return try MPCache.directory.path
     }
 
     public func pruneCache(maxAgeMs: Int64, maxBytes: Int64) async throws -> NativeCachePruneResult {

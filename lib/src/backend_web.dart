@@ -14,9 +14,16 @@ import 'web_asset.dart';
 MediaPickerPlatform createPlatform() => WebMediaPickerPlatform();
 
 class _TrackedBlob {
-  _TrackedBlob({required this.created, required this.size});
+  _TrackedBlob({
+    required this.created,
+    required this.size,
+    required this.blob,
+    required this.fileName,
+  });
   final DateTime created;
   final int size;
+  final web.Blob blob;
+  String fileName;
 }
 
 final Map<String, _TrackedBlob> _objectUrls = <String, _TrackedBlob>{};
@@ -78,9 +85,14 @@ String _extensionForMime(String mime, {String fallback = 'bin'}) {
   }
 }
 
-String _registerUrl(web.Blob blob) {
+String _registerUrl(web.Blob blob, {String fileName = ''}) {
   final url = web.URL.createObjectURL(blob);
-  _objectUrls[url] = _TrackedBlob(created: DateTime.now(), size: blob.size);
+  _objectUrls[url] = _TrackedBlob(
+    created: DateTime.now(),
+    size: blob.size,
+    blob: blob,
+    fileName: fileName,
+  );
   return url;
 }
 
@@ -182,6 +194,179 @@ Future<({int width, int height, int durationMs})> _videoInfo(
   }
 }
 
+Future<bool> _isAnimatedBlob(web.Blob blob, String mime) async {
+  final lower = mime.toLowerCase();
+  if (lower != 'image/gif' && lower != 'image/webp' && lower != 'image/png') {
+    return false;
+  }
+  try {
+    const probeBytes = 64 * 1024;
+    final probe = blob.size <= probeBytes ? blob : blob.slice(0, probeBytes);
+    final b = await _bytesOf(probe);
+    if (lower == 'image/gif') {
+      if (b.length < 13) return false;
+      var offset = 13;
+      final globalTable = (b[10] & 0x80) != 0;
+      if (globalTable) offset += 3 * (1 << ((b[10] & 0x07) + 1));
+      var frames = 0;
+      while (offset < b.length) {
+        final block = b[offset++];
+        if (block == 0x3B) break;
+        if (block == 0x21) {
+          if (offset >= b.length) break;
+          offset += 1; // extension label
+          while (offset < b.length) {
+            final size = b[offset++];
+            if (size == 0) break;
+            offset += size;
+          }
+        } else if (block == 0x2C) {
+          frames += 1;
+          if (frames > 1) return true;
+          if (offset + 9 > b.length) break;
+          final flags = b[offset + 8];
+          offset += 9;
+          if ((flags & 0x80) != 0) {
+            offset += 3 * (1 << ((flags & 0x07) + 1));
+          }
+          offset += 1; // LZW min code size
+          while (offset < b.length) {
+            final size = b[offset++];
+            if (size == 0) break;
+            offset += size;
+          }
+        } else {
+          break;
+        }
+      }
+      return false;
+    }
+    if (lower == 'image/png') {
+      for (var i = 0; i + 4 <= b.length; i++) {
+        if (b[i] == 0x61 &&
+            b[i + 1] == 0x63 &&
+            b[i + 2] == 0x54 &&
+            b[i + 3] == 0x4C) {
+          return true;
+        }
+      }
+      return false;
+    }
+    // WebP: VP8X animation flag (0x02) or an ANIM chunk.
+    if (b.length >= 21 &&
+        b[12] == 0x56 &&
+        b[13] == 0x50 &&
+        b[14] == 0x38 &&
+        b[15] == 0x58) {
+      return b[20] & 0x02 != 0;
+    }
+    for (var i = 12; i + 4 <= b.length; i++) {
+      if (b[i] == 0x41 &&
+          b[i + 1] == 0x4E &&
+          b[i + 2] == 0x49 &&
+          b[i + 3] == 0x4D) {
+        return true;
+      }
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+class _WebGeometry {
+  const _WebGeometry({
+    required this.sx,
+    required this.sy,
+    required this.sw,
+    required this.sh,
+    required this.targetW,
+    required this.targetH,
+    required this.changed,
+  });
+
+  final int sx;
+  final int sy;
+  final int sw;
+  final int sh;
+  final int targetW;
+  final int targetH;
+  final bool changed;
+}
+
+_WebGeometry _webGeometry(int srcW, int srcH, MediaProcessingOptions options) {
+  var left = 0.0;
+  var top = 0.0;
+  var right = 1.0;
+  var bottom = 1.0;
+  final crop = options.crop;
+  if (crop != null) {
+    left = crop.left;
+    top = crop.top;
+    right = crop.right;
+    bottom = crop.bottom;
+  }
+
+  void centerCropToRatio(double ratio) {
+    final w = right - left;
+    final h = bottom - top;
+    final current = (w * srcW) / (h * srcH);
+    if (current > ratio) {
+      final newW = h * srcH * ratio / srcW;
+      final dx = (w - newW) / 2;
+      left += dx;
+      right -= dx;
+    } else if (current < ratio) {
+      final newH = w * srcW / ratio / srcH;
+      final dy = (h - newH) / 2;
+      top += dy;
+      bottom -= dy;
+    }
+  }
+
+  final aspect = options.aspectRatio;
+  if (aspect != null) centerCropToRatio(aspect);
+  final boxW = options.effectiveMaxWidth;
+  final boxH = options.effectiveMaxHeight;
+  final cover = options.fit == ImageFit.cover && boxW != null && boxH != null;
+  if (cover) centerCropToRatio(boxW / boxH);
+
+  final sx = (left * srcW).round().clamp(0, srcW - 1);
+  final sy = (top * srcH).round().clamp(0, srcH - 1);
+  final ex = (right * srcW).round().clamp(sx + 1, srcW);
+  final ey = (bottom * srcH).round().clamp(sy + 1, srcH);
+  final sw = ex - sx;
+  final sh = ey - sy;
+
+  var scale = 1.0;
+  if (cover) {
+    scale = math.max(boxW / sw, boxH / sh);
+  } else {
+    if (boxW != null && sw > boxW) scale = boxW / sw;
+    if (boxH != null && sh > boxH) {
+      scale = math.min(scale, boxH / sh);
+    }
+  }
+  if (scale > 1.0) scale = 1.0;
+  final targetW = (sw * scale).round().clamp(1, sw);
+  final targetH = (sh * scale).round().clamp(1, sh);
+  return _WebGeometry(
+    sx: sx,
+    sy: sy,
+    sw: sw,
+    sh: sh,
+    targetW: targetW,
+    targetH: targetH,
+    changed:
+        sx != 0 ||
+        sy != 0 ||
+        sw != srcW ||
+        sh != srcH ||
+        targetW != srcW ||
+        targetH != srcH,
+  );
+}
+
 Future<web.Blob> _encodeImage(
   web.Blob source,
   MediaProcessingOptions options,
@@ -202,24 +387,21 @@ Future<web.Blob> _encodeImage(
         'Image has invalid dimensions',
       );
     }
-    var scale = 1.0;
-    final maxW = options.maxWidth;
-    final maxH = options.maxHeight;
-    if (maxW != null && srcW > maxW) {
-      scale = maxW / srcW;
-    }
-    if (maxH != null && srcH > maxH) {
-      final hScale = maxH / srcH;
-      if (hScale < scale) scale = hScale;
-    }
-    final targetW = (srcW * scale).round().clamp(1, srcW);
-    final targetH = (srcH * scale).round().clamp(1, srcH);
-
+    final geometry = _webGeometry(srcW, srcH, options);
     final noReencode =
         options.format == OutputFormat.original &&
-        targetW == srcW &&
-        targetH == srcH;
+        !geometry.changed &&
+        !options.stripMetadata;
     if (noReencode) return source;
+
+    if (options.preserveAnimation &&
+        await _isAnimatedBlob(source, sourceMime)) {
+      throw _err(
+        MediaPickerErrorCode.unsupportedOperation,
+        'Animated images cannot be transformed while preserveAnimation is true; '
+        'set preserveAnimation: false to flatten the animation',
+      );
+    }
 
     final String mime;
     switch (options.format) {
@@ -245,7 +427,7 @@ Future<web.Blob> _encodeImage(
                 : 'image/jpeg';
     }
 
-    final canvas = web.OffscreenCanvas(targetW, targetH);
+    final canvas = web.OffscreenCanvas(geometry.targetW, geometry.targetH);
     final ctx =
         canvas.getContext('2d') as web.OffscreenCanvasRenderingContext2D?;
     if (ctx == null) {
@@ -254,7 +436,17 @@ Future<web.Blob> _encodeImage(
         'Canvas 2D is not available in this browser',
       );
     }
-    ctx.drawImage(img, 0, 0, targetW, targetH);
+    ctx.drawImage(
+      img,
+      geometry.sx,
+      geometry.sy,
+      geometry.sw,
+      geometry.sh,
+      0,
+      0,
+      geometry.targetW,
+      geometry.targetH,
+    );
     final encodeOptions = web.ImageEncodeOptions(
       type: mime,
       quality: mime == 'image/png' ? 1 : options.quality,
@@ -288,7 +480,7 @@ Future<PickedAsset> _assetFromBlob(
   final isVideo = kind == MediaKind.video || declaredMime.startsWith('video/');
   if (isVideo) {
     final info = await _videoInfo(blob);
-    final url = _registerUrl(blob);
+    final url = _registerUrl(blob, fileName: fileName);
     return PickedAsset(
       uri: url,
       kind: MediaKind.video,
@@ -310,6 +502,7 @@ Future<PickedAsset> _assetFromBlob(
       openRead:
           ({int? start, int? end, required int chunkSize}) =>
               _blobChunks(blob, start: start, end: end, chunkSize: chunkSize),
+      release: () async => _revokeUrl(url),
       webBlob: blob,
       webFile: sourceFile,
     );
@@ -317,7 +510,8 @@ Future<PickedAsset> _assetFromBlob(
 
   final before = await _imageSize(blob);
   final encoded = await _encodeImage(blob, options, declaredMime);
-  final passthrough = identical(encoded, blob);
+  final passthrough =
+      identical(encoded, blob) && options.format == OutputFormat.original;
   final after = passthrough ? before : await _imageSize(encoded);
   final outMime =
       encoded.type.isEmpty
@@ -333,7 +527,7 @@ Future<PickedAsset> _assetFromBlob(
       passthrough
           ? fileName
           : 'mmp_${DateTime.now().millisecondsSinceEpoch}_${_counter += 1}.$extension';
-  final url = _registerUrl(encoded);
+  final url = _registerUrl(encoded, fileName: outName);
   ExifMetadata? exif;
   if (options.includeExif) {
     // Browsers strip metadata from canvas-encoded output, so read what the
@@ -370,6 +564,7 @@ Future<PickedAsset> _assetFromBlob(
     openRead:
         ({int? start, int? end, required int chunkSize}) =>
             _blobChunks(encoded, start: start, end: end, chunkSize: chunkSize),
+    release: () async => _revokeUrl(url),
     webBlob: encoded,
     webFile: passthrough ? sourceFile : null,
   );
@@ -443,7 +638,13 @@ String _acceptFor(List<MediaKind> kinds) {
 }
 
 class WebMediaPickerPlatform
-    implements MediaPickerPlatform, MediaSourceProcessor {
+    implements
+        MediaPickerPlatform,
+        MediaSourceProcessor,
+        AssetHandleResolver,
+        CacheInspector,
+        StreamingAssetSaver,
+        MediaClipboardReader {
   WebMediaPickerPlatform();
 
   static const _capabilities = MediaPickerCapabilities(
@@ -641,6 +842,142 @@ class WebMediaPickerPlatform
   Future<void> deleteAsset(PickedAsset asset) async {
     if (_objectUrls.containsKey(asset.uri)) {
       _revokeUrl(asset.uri);
+    }
+  }
+
+  @override
+  Future<MediaCacheInfo> cacheInfo() async {
+    final entries =
+        _objectUrls.values.toList()
+          ..sort((a, b) => a.created.compareTo(b.created));
+    if (entries.isEmpty) return MediaCacheInfo.empty;
+    return MediaCacheInfo(
+      fileCount: entries.length,
+      totalBytes: entries.fold<int>(0, (sum, e) => sum + e.size),
+      oldest: entries.first.created,
+      newest: entries.last.created,
+    );
+  }
+
+  @override
+  Future<List<CachedAssetInfo>> listCachedAssets() async {
+    final entries =
+        _objectUrls.entries.toList()
+          ..sort((a, b) => a.value.created.compareTo(b.value.created));
+    return [
+      for (final entry in entries)
+        CachedAssetInfo(
+          uri: entry.key,
+          fileName:
+              entry.value.fileName.isNotEmpty
+                  ? entry.value.fileName
+                  : entry.key,
+          sizeBytes: entry.value.size,
+          created: entry.value.created,
+          modified: entry.value.created,
+        ),
+    ];
+  }
+
+  @override
+  Future<PickedAsset> openAssetHandle(PickedAssetHandle handle) async {
+    final tracked = _objectUrls[handle.uri];
+    if (tracked == null) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.processingFailed,
+        'The Web asset handle is no longer cached: ${handle.uri}',
+        operation: MediaPickerErrorOperation.openHandle,
+        details: {'uri': handle.uri},
+      );
+    }
+    final blob = tracked.blob;
+    return PickedAsset(
+      path: null,
+      uri: handle.uri,
+      kind: handle.kind,
+      mimeType: handle.mimeType,
+      width: handle.width,
+      height: handle.height,
+      fileSize: handle.fileSize,
+      fileName: handle.fileName,
+      durationMs: handle.durationMs,
+      assetId: handle.assetId,
+      readBytes: () => _bytesOf(blob),
+      openRead:
+          ({int? start, int? end, required int chunkSize}) =>
+              _blobChunks(blob, start: start, end: end, chunkSize: chunkSize),
+      release: () async => _revokeUrl(handle.uri),
+      webBlob: blob,
+    );
+  }
+
+  @override
+  Future<void> saveAssetStream(
+    PickedAsset asset, {
+    String? path,
+    required int chunkSize,
+    required void Function(int completed, int total) onProgress,
+    required PickCancelToken cancelToken,
+  }) async {
+    if (chunkSize <= 0) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.invalidOptions,
+        'chunkSize must be greater than zero',
+      );
+    }
+    if (cancelToken.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The save was canceled before it started',
+      );
+    }
+    onProgress(0, asset.fileSize);
+    if (cancelToken.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The save was canceled',
+      );
+    }
+    await saveAsset(asset, path: path);
+    onProgress(asset.fileSize, asset.fileSize);
+  }
+
+  @override
+  Future<MediaSource?> readClipboardMedia({
+    String? fileName,
+    MediaKind? kind,
+  }) async {
+    try {
+      final items = (await web.window.navigator.clipboard.read().toDart).toDart;
+      for (final item in items) {
+        final types = item.types.toDart;
+        for (final type in types) {
+          final mime = type.toDart;
+          if (!mime.startsWith('image/') && !mime.startsWith('video/')) {
+            continue;
+          }
+          final blob = await item.getType(mime).toDart;
+          final ext = _extensionForMime(mime);
+          return WebBlobMediaSource(
+            blob,
+            fileName:
+                (fileName != null && fileName.isNotEmpty)
+                    ? fileName
+                    : 'clipboard.$ext',
+            kind:
+                kind ??
+                (mime.startsWith('video/') ? MediaKind.video : MediaKind.image),
+          );
+        }
+      }
+      return null;
+    } catch (e) {
+      throw MediaPickerException(
+        MediaPickerErrorCode.permissionDenied,
+        'Could not read media from the clipboard: $e',
+        operation: MediaPickerErrorOperation.clipboard,
+        cause: e,
+      );
     }
   }
 

@@ -1626,6 +1626,533 @@ void main() {
       await sub.cancel();
     });
   });
+  group('roadmap APIs', () {
+    test('rich processing options validate, normalize and compare', () {
+      const opts = MediaProcessingOptions(
+        maxDimension: 100,
+        fit: ImageFit.cover,
+        aspectRatio: 1,
+        crop: CropRect(left: 0.1, top: 0.2, right: 0.9, bottom: 0.8),
+        stripMetadata: true,
+        preserveAnimation: false,
+      );
+      expect(opts.effectiveMaxWidth, 100);
+      expect(opts.effectiveMaxHeight, 100);
+      expect(opts.resizes, isTrue);
+      expect(opts.isPassthrough, isFalse);
+      expect(
+        const MediaProcessingOptions(
+          maxWidth: 50,
+          maxDimension: 100,
+        ).effectiveMaxWidth,
+        50,
+      );
+      expect(
+        const MediaProcessingOptions(
+          maxHeight: 200,
+          maxDimension: 100,
+        ).effectiveMaxHeight,
+        100,
+      );
+      expect(const MediaProcessingOptions().isPassthrough, isTrue);
+      expect(
+        const MediaProcessingOptions(aspectRatio: 2).isPassthrough,
+        isFalse,
+      );
+      expect(
+        const MediaProcessingOptions(
+          crop: CropRect(left: 0, top: 0, right: 0.5, bottom: 0.5),
+        ).isPassthrough,
+        isFalse,
+      );
+      expect(
+        const MediaProcessingOptions(stripMetadata: true).isPassthrough,
+        isFalse,
+      );
+      expect(opts.copyWith(maxDimension: null).maxDimension, isNull);
+      expect(opts.copyWith(fit: ImageFit.contain).fit, ImageFit.contain);
+      expect(opts.copyWith(crop: null).crop, isNull);
+      expect(opts.copyWith(aspectRatio: null).aspectRatio, isNull);
+      expect(opts.copyWith(stripMetadata: false).stripMetadata, isFalse);
+      expect(opts.copyWith(preserveAnimation: true).preserveAnimation, isTrue);
+      expect(opts, opts.copyWith());
+      expect(opts.hashCode, opts.copyWith().hashCode);
+      expect(opts.toString(), contains('fit: cover'));
+      const crop = CropRect(left: 0.1, top: 0.2, right: 0.9, bottom: 0.8);
+      expect(CropRect.fromJson(crop.toJson()), crop);
+      expect(crop.width, closeTo(0.8, 1e-9));
+      expect(crop.height, closeTo(0.6, 1e-9));
+      expect(crop.toString(), contains('0.1'));
+
+      const bad = <MediaProcessingOptions>[
+        MediaProcessingOptions(maxDimension: 0),
+        MediaProcessingOptions(aspectRatio: 0),
+        MediaProcessingOptions(aspectRatio: -1),
+        MediaProcessingOptions(aspectRatio: double.nan),
+        MediaProcessingOptions(aspectRatio: double.infinity),
+        MediaProcessingOptions(
+          crop: CropRect(left: -0.1, top: 0, right: 1, bottom: 1),
+        ),
+        MediaProcessingOptions(
+          crop: CropRect(left: 0, top: 0, right: 1.1, bottom: 1),
+        ),
+        MediaProcessingOptions(
+          crop: CropRect(left: 0.5, top: 0, right: 0.5, bottom: 1),
+        ),
+        MediaProcessingOptions(
+          crop: CropRect(left: 0, top: 0.8, right: 1, bottom: 0.2),
+        ),
+      ];
+      for (final p in bad) {
+        expect(
+          () => validatePickOptions(PickMediaOptions(processing: p)),
+          throwsA(
+            isA<MediaPickerException>().having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.invalidOptions,
+            ),
+          ),
+        );
+      }
+    });
+
+    test(
+      'structured errors expose operation, retryability and details',
+      () async {
+        const error = MediaPickerException(
+          MediaPickerErrorCode.busy,
+          'busy',
+          operation: MediaPickerErrorOperation.pick,
+          details: {'path': '/tmp/a.jpg'},
+        );
+        expect(error.operation, 'pick');
+        expect(error.details!['path'], '/tmp/a.jpg');
+        expect(error.isRetryable, isTrue);
+        expect(error.isCanceled, isFalse);
+        expect(error.toString(), contains('[pick]'));
+        expect(
+          const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'x',
+          ).isCanceled,
+          isTrue,
+        );
+        expect(
+          const MediaPickerException(
+            MediaPickerErrorCode.permissionDenied,
+            'x',
+          ).isPermissionDenied,
+          isTrue,
+        );
+        expect(
+          const MediaPickerException(
+            MediaPickerErrorCode.processingFailed,
+            'x',
+            isRetryable: false,
+          ).isRetryable,
+          isFalse,
+        );
+        expect(
+          const MediaPickerException(
+            MediaPickerErrorCode.invalidOptions,
+            'x',
+          ).isRetryable,
+          isFalse,
+        );
+        final tagged = const MediaPickerException(
+          MediaPickerErrorCode.invalidOptions,
+          'bad',
+        ).withOperation(MediaPickerErrorOperation.process);
+        expect(tagged.operation, 'process');
+        expect(tagged.withOperation('other').operation, 'process');
+
+        final fake = FakeMediaPickerPlatform(capabilitiesValue: _allCaps);
+        final picker = MediaPicker(platform: fake);
+        await expectLater(
+          picker.pick(const PickMediaOptions(selectionLimit: 0)),
+          throwsA(
+            isA<MediaPickerException>()
+                .having((e) => e.operation, 'operation', 'pick')
+                .having(
+                  (e) => e.code,
+                  'code',
+                  MediaPickerErrorCode.invalidOptions,
+                ),
+          ),
+        );
+        await expectLater(
+          picker.processUri('x', const MediaProcessingOptions(maxWidth: 0)),
+          throwsA(
+            isA<MediaPickerException>().having(
+              (e) => e.operation,
+              'operation',
+              'process',
+            ),
+          ),
+        );
+        await expectLater(
+          picker.saveAsset(_asset('a.jpg'), path: ''),
+          completes,
+        );
+      },
+    );
+
+    test(
+      'asset handles serialize and PickedAsset release is disposable',
+      () async {
+        var released = 0;
+        final asset = PickedAsset(
+          path: '/tmp/a.jpg',
+          uri: 'file:///tmp/a.jpg',
+          kind: MediaKind.video,
+          mimeType: 'video/mp4',
+          width: 320,
+          height: 240,
+          fileSize: 99,
+          fileName: 'a.mp4',
+          durationMs: 4200,
+          assetId: 'id-1',
+          release: () async => released += 1,
+        );
+        final handle = asset.toHandle();
+        expect(handle.version, PickedAssetHandle.currentVersion);
+        expect(handle.fileName, 'a.mp4');
+        expect(handle.kind, MediaKind.video);
+        final restored = PickedAssetHandle.fromJson(handle.toJson());
+        expect(restored.path, asset.path);
+        expect(restored.uri, asset.uri);
+        expect(restored.kind, asset.kind);
+        expect(restored.mimeType, asset.mimeType);
+        expect(restored.width, asset.width);
+        expect(restored.height, asset.height);
+        expect(restored.fileSize, asset.fileSize);
+        expect(restored.fileName, asset.fileName);
+        expect(restored.durationMs, asset.durationMs);
+        expect(restored.assetId, asset.assetId);
+        expect(restored.toString(), contains('a.mp4'));
+        expect(
+          () => PickedAssetHandle.fromJson({'version': 99, 'uri': 'x'}),
+          throwsA(
+            isA<MediaPickerException>()
+                .having((e) => e.operation, 'operation', 'openHandle')
+                .having((e) => e.code, 'code', 'E_INVALID_OPTIONS'),
+          ),
+        );
+        await asset.release();
+        await asset.dispose();
+        expect(released, 2);
+        final plain = _asset('plain.jpg');
+        await plain.release();
+
+        final fake = FakeMediaPickerPlatform(
+          capabilitiesValue: _allCaps,
+          resolvedAsset: _asset('resolved.jpg'),
+          cacheInfoValue: const MediaCacheInfo(
+            fileCount: 2,
+            totalBytes: 10,
+            oldest: null,
+            newest: null,
+          ),
+          cachedAssetsValue: [
+            CachedAssetInfo(
+              uri: 'file:///tmp/x.jpg',
+              fileName: 'x.jpg',
+              sizeBytes: 10,
+              created: DateTime(2026),
+              modified: DateTime(2026),
+            ),
+          ],
+          clipboardMedia: BytesMediaSource(Uint8List.fromList([1]), 'jpg'),
+        );
+        final picker = MediaPicker(platform: fake);
+        expect((await picker.openAssetHandle(handle)).fileName, 'resolved.jpg');
+        expect((await picker.cacheInfo()).fileCount, 2);
+        final listed = await picker.listCachedAssets();
+        expect(listed.single.fileName, 'x.jpg');
+        expect(listed.single.toString(), contains('x.jpg'));
+        expect(await picker.readClipboardMedia(), isA<BytesMediaSource>());
+        final imported = await picker.importClipboard();
+        expect(imported!.fileName, 'processed.jpg');
+        expect(fake.lastProcessedBytes, [1]);
+        await picker.releaseAsset(asset);
+        expect(released, 3);
+
+        final caps = CachedAssetInfo(
+          uri: 'x',
+          fileName: 'x',
+          sizeBytes: 1,
+          created: DateTime(2026, 1, 2),
+          modified: DateTime(2026, 1, 2),
+        );
+        expect(caps, isNot(listed.single));
+        expect(caps.toString(), contains('x'));
+        const info = MediaCacheInfo(fileCount: 0, totalBytes: 0);
+        expect(info, MediaCacheInfo.empty);
+        expect(info.toString(), contains('files: 0'));
+      },
+    );
+
+    test('ClipboardMediaSource imports through processBytes', () async {
+      final fake = FakeMediaPickerPlatform(capabilitiesValue: _allCaps);
+      final picker = MediaPicker(platform: fake);
+      final asset = await picker.importMedia(
+        ClipboardMediaSource(
+          Uint8List.fromList([7, 8]),
+          'png',
+          fileName: 'paste.png',
+        ),
+      );
+      expect(asset.fileName, 'processed.png');
+      expect(fake.lastProcessedExtension, 'png');
+      expect(fake.lastProcessedBytes, [7, 8]);
+    });
+
+    test(
+      'startPick and startCapture stream events and expose results',
+      () async {
+        final fake = _ControlledPickPlatform();
+        final picker = MediaPicker(platform: fake);
+        final op = picker.startPick(const PickMediaOptions(selectionLimit: 2));
+        expect(op.isCapture, isFalse);
+        expect(op.options, isA<PickMediaOptions>());
+        final events = <PickEvent>[];
+        final sub = op.events.listen(events.add);
+        await Future<void>.delayed(Duration.zero);
+        final result = PickResult.picked([
+          _asset('one.jpg'),
+          _asset('two.jpg'),
+        ]);
+        fake.pickCompleter!.complete(result);
+        expect((await op.result).assets.length, 2);
+        await Future<void>.delayed(Duration.zero);
+        await sub.cancel();
+        expect(events.whereType<PickStarted>(), hasLength(1));
+        expect(events.whereType<PickAssetEvent>(), hasLength(2));
+        expect(events.whereType<PickFinished>(), hasLength(1));
+        expect(op.isCanceled, isFalse);
+
+        final fake2 = _ControlledPickPlatform();
+        final picker2 = MediaPicker(platform: fake2);
+        final capture = picker2.startCapture(
+          CaptureMediaOptions.photo(camera: CameraDevice.front),
+        );
+        expect(capture.isCapture, isTrue);
+        final canceledEvents = <PickEvent>[];
+        final sub2 = capture.events.listen(canceledEvents.add);
+        await Future<void>.delayed(Duration.zero);
+        capture.cancel();
+        await expectLater(
+          capture.result,
+          throwsA(
+            isA<MediaPickerException>()
+                .having((e) => e.code, 'code', MediaPickerErrorCode.canceled)
+                .having((e) => e.operation, 'operation', 'capture'),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await sub2.cancel();
+        expect(canceledEvents.whereType<PickCanceled>(), hasLength(1));
+        expect(capture.isCanceled, isTrue);
+        // Complete the underlying future so no pending work remains.
+        fake2.pickCompleter?.complete(const PickResult.canceled());
+      },
+    );
+
+    test('ProcessingOperation reports progress and cancels', () async {
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _allCaps,
+        processedAsset: _asset('done.jpg'),
+      );
+      final picker = MediaPicker(platform: fake);
+      final op = picker.startProcessBytes(
+        Uint8List.fromList([1, 2, 3]),
+        'jpg',
+        const MediaProcessingOptions(maxDimension: 50),
+      );
+      final progress = <TransferProgress>[];
+      final sub = op.progress.listen(progress.add);
+      final asset = await op.result;
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(asset.fileName, 'done.jpg');
+      expect(op.options.maxDimension, 50);
+      expect(op.source, isNull);
+      expect(progress.first.completed, 0);
+      expect(progress.last.fraction, 1);
+      expect(fake.lastProcessingOptions!.maxDimension, 50);
+
+      final pending = _PendingProcessingPlatform();
+      final picker2 = MediaPicker(platform: pending);
+      final op2 = picker2.startImportMedia(
+        BytesMediaSource(Uint8List(1), 'jpg'),
+      );
+      final progress2 = <TransferProgress>[];
+      final sub2 = op2.progress.listen(progress2.add);
+      await Future<void>.delayed(Duration.zero);
+      op2.cancel();
+      await expectLater(
+        op2.result,
+        throwsA(
+          isA<MediaPickerException>()
+              .having((e) => e.code, 'code', MediaPickerErrorCode.canceled)
+              .having((e) => e.operation, 'operation', 'process'),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      await sub2.cancel();
+      expect(op2.isCanceled, isTrue);
+      expect(progress2, isNotEmpty);
+      pending.completer.complete(_asset('late.jpg'));
+    });
+
+    test('saveAssetStream reports progress and handles cancellation', () async {
+      final payload = Uint8List.fromList(List.generate(100, (i) => i));
+      final asset = FakeMediaPickerPlatform.fakeAsset(
+        fileName: 'save.jpg',
+        bytes: payload,
+      );
+      final fake = FakeMediaPickerPlatform(capabilitiesValue: _allCaps);
+      final picker = MediaPicker(platform: fake);
+      final op = picker.saveAssetStream(asset, path: '/tmp/out.jpg');
+      final progress = <TransferProgress>[];
+      final sub = op.progress.listen(progress.add);
+      await op.result;
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(fake.lastSavedPath, '/tmp/out.jpg');
+      expect(progress.first.completed, 0);
+      expect(progress.last.fraction, 1);
+      expect(op.isCanceled, isFalse);
+
+      final canceled = PickCancelToken()..cancel();
+      final op2 = picker.saveAssetStream(
+        asset,
+        path: '/tmp/out.jpg',
+        cancelToken: canceled,
+      );
+      await expectLater(
+        op2.result,
+        throwsA(
+          isA<MediaPickerException>()
+              .having((e) => e.code, 'code', MediaPickerErrorCode.canceled)
+              .having((e) => e.operation, 'operation', 'saveAsset'),
+        ),
+      );
+      expect(op2.isCanceled, isTrue);
+
+      final op3 = picker.saveAssetStream(
+        asset,
+        path: '/tmp/out.jpg',
+        chunkSize: 0,
+      );
+      await expectLater(
+        op3.result,
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.invalidOptions,
+          ),
+        ),
+      );
+    });
+
+    test(
+      'pickStream forwards live assets without duplicating final events',
+      () async {
+        final fake = _ControlledPickPlatform();
+        final picker = MediaPicker(platform: fake);
+        final events = <PickEvent>[];
+        final done = Completer<void>();
+        final sub = picker.pickStream().listen(
+          events.add,
+          onDone: done.complete,
+        );
+        await Future<void>.delayed(Duration.zero);
+        final live = _asset('live.jpg');
+        fake.emitPickedAsset(live);
+        await Future<void>.delayed(Duration.zero);
+        final liveEvents = events.whereType<PickAssetEvent>().toList();
+        expect(liveEvents, hasLength(1));
+        expect(liveEvents.single.live, isTrue);
+        expect(liveEvents.single.asset.fileName, 'live.jpg');
+        expect(liveEvents.single.total, 0);
+        fake.pickCompleter!.complete(
+          PickResult.picked([live, _asset('second.jpg')]),
+        );
+        await done.future.timeout(const Duration(seconds: 5));
+        await sub.cancel();
+        final all = events.whereType<PickAssetEvent>().toList();
+        expect(all, hasLength(2));
+        expect(all.where((e) => e.live), hasLength(1));
+        final finalEvent = all.singleWhere((e) => !e.live);
+        expect(finalEvent.asset.fileName, 'second.jpg');
+        expect(finalEvent.index, 1);
+        expect(finalEvent.total, 2);
+        expect((events.last as PickFinished).result.assets, hasLength(2));
+      },
+    );
+
+    test('new top-level helpers route through the default instance', () async {
+      final fake = FakeMediaPickerPlatform(
+        capabilitiesValue: _allCaps,
+        pickResult: PickResult.picked([_asset('a.jpg')]),
+        captureResult: PickResult.picked([_asset('c.jpg')]),
+        processedAsset: _asset('out.jpg'),
+        resolvedAsset: _asset('handle.jpg'),
+        cacheInfoValue: const MediaCacheInfo(fileCount: 1, totalBytes: 2),
+        cachedAssetsValue: const [],
+        clipboardMedia: BytesMediaSource(Uint8List(1), 'jpg'),
+      );
+      debugSetMediaPickerPlatform(fake);
+      addTearDown(() => debugSetMediaPickerPlatform(null));
+      final pickOp = startPickMedia();
+      expect((await pickOp.result).assets.single.fileName, 'a.jpg');
+      final capOp = startCaptureMedia();
+      expect((await capOp.result).assets.single.fileName, 'c.jpg');
+      expect(
+        (await startProcessBytes(Uint8List(1), 'jpg').result).fileName,
+        'out.jpg',
+      );
+      expect(
+        (await startImportMedia(BytesMediaSource(Uint8List(1), 'jpg')).result)
+            .fileName,
+        'out.jpg',
+      );
+      final imported = await importMediaList([
+        BytesMediaSource(Uint8List(1), 'jpg'),
+        BytesMediaSource(Uint8List(2), 'jpg'),
+      ]);
+      expect(imported, hasLength(2));
+      final asset = _asset('a.jpg');
+      final save = saveAssetStream(asset, path: '/tmp/a.jpg');
+      await save.result;
+      expect((await openAssetHandle(asset.toHandle())).fileName, 'handle.jpg');
+      expect((await cacheInfo()).fileCount, 1);
+      expect(await listCachedAssets(), isEmpty);
+      await releaseAsset(asset);
+      expect((await readClipboardMedia())!.runtimeType, BytesMediaSource);
+      expect((await importClipboard())!.fileName, 'out.jpg');
+    });
+  });
+}
+
+class _PendingProcessingPlatform extends FakeMediaPickerPlatform {
+  _PendingProcessingPlatform() : super(capabilitiesValue: _allCaps);
+  final Completer<PickedAsset> completer = Completer<PickedAsset>();
+
+  @override
+  Future<PickedAsset> processBytes(
+    Uint8List data,
+    String fileExtension,
+    MediaProcessingOptions options,
+  ) {
+    lastProcessedBytes = data;
+    lastProcessedExtension = fileExtension;
+    lastProcessingOptions = options;
+    return completer.future;
+  }
 }
 
 class _ControlledPickPlatform extends FakeMediaPickerPlatform {
@@ -1636,6 +2163,13 @@ class _ControlledPickPlatform extends FakeMediaPickerPlatform {
   @override
   Future<PickResult> pickMedia(PickMediaOptions options) {
     lastPickOptions = options;
+    pickCompleter = Completer<PickResult>();
+    return pickCompleter!.future;
+  }
+
+  @override
+  Future<PickResult> captureMedia(CaptureMediaOptions options) {
+    lastCaptureOptions = options;
     pickCompleter = Completer<PickResult>();
     return pickCompleter!.future;
   }

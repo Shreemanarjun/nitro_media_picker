@@ -2,7 +2,16 @@
 
 ### Added
 
-- `MediaSource` and `MediaPicker.importMedia` for path, URI, bytes, and browser `File` or `Blob` inputs across all platforms. Web adds `processWebFile`, `processWebBlob`, `WebFileMediaSource`, and `WebBlobMediaSource` through `package:nitro_media_picker/web.dart`.
+- Richer `MediaProcessingOptions`: `maxDimension` shorthand, `fit` (`ImageFit.contain` / `ImageFit.cover`), `aspectRatio`, normalized `CropRect`, `stripMetadata`, and `preserveAnimation`. Implemented in the Web canvas pipeline and the Android, Apple, Windows, and Linux native pipelines, including native bridge and generated code updates.
+- Operation handles: `MediaPicker.startPick`, `startCapture`, `startProcessFile`, `startProcessUri`, `startProcessBytes`, `startImportMedia` returning `PickOperation`, `ProcessingOperation`, and `SaveOperation` with event/progress streams, result futures, and cancellation.
+- Streaming `MediaPicker.saveAssetStream` with chunked file writes on native platforms, byte progress, cancellation, and cleanup of partial files; Web reports progress around the download anchor.
+- Optional capability interfaces in `platform.dart`: `AssetHandleResolver`, `CacheInspector`, `StreamingAssetSaver`, `MediaClipboardReader`, `AssetReleaser`, and `PickedAssetStreamer`, alongside `MediaSourceProcessor`.
+- Structured `MediaPickerException` fields: `operation` (`MediaPickerErrorOperation`), `isRetryable`, `details`, plus `isCanceled`, `isPermissionDenied`, and `withOperation`.
+- `PickedAssetHandle` / `PickedAsset.toHandle()` and `MediaPicker.openAssetHandle` for serializing assets across isolates and background workers.
+- Explicit `PickedAsset.release()` / `dispose()`, `MediaPicker.releaseAsset`, `MediaPicker.cacheInfo`, `MediaPicker.listCachedAssets`, `MediaCacheInfo`, and `CachedAssetInfo`. Native cache listing uses the new Nitro `cacheDirectory()` method; Web lists tracked blob URLs.
+- Clipboard and drop adapters: `ClipboardMediaSource`, `MediaPicker.readClipboardMedia`, `MediaPicker.importClipboard`, `MediaPicker.importMediaList`, plus Web helpers `readWebClipboardMedia`, `droppedWebMediaSources`, and `importDroppedWebMedia` in `package:nitro_media_picker/web.dart`.
+- True per-asset live streaming from native pick/capture through the Nitro `onPickedAsset` stream and `PickedAssetStreamer`; `PickAssetEvent.live` marks live events and final result events skip duplicates.
+- New `MediaSource` and `MediaPicker.importMedia` for path, URI, bytes, and browser `File` or `Blob` inputs across all platforms. Web adds `processWebFile`, `processWebBlob`, `WebFileMediaSource`, and `WebBlobMediaSource` through `package:nitro_media_picker/web.dart`.
 - `MediaPicker.pickStream` with typed `PickEvent`s (`PickStarted`, `PickProgressEvent`, `PickAssetEvent`, `PickFinished`, `PickCanceled`, `PickFailed`) and cancellation.
 - `PickedAsset.pipeTo(StreamSink<List<int>>)` for streaming chunks into a sink.
 - `PickedAsset.openRead({start, end, chunkSize})` and `readRange(start, [end])` for bounded, chunked reads on every platform. Native platforms stream from the cache file; Web slices the browser `Blob` one chunk at a time instead of materializing the full file in Dart memory.

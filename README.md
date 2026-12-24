@@ -11,15 +11,17 @@
 - System pickers on Android, iOS, macOS, Windows, Linux, and Web.
 - Camera capture on Android, iOS, macOS, and Web.
 - Capability checks before system UI opens. Unsupported formats and operations throw typed errors.
-- Resize and re-encode to JPEG, PNG, HEIC on Apple platforms, and WebP on Android and Web.
-- Typed `ExifMetadata` on every platform. `includeExif` reads metadata and writes it into re-encoded images on Apple platforms and Android.
+- Resize and re-encode to JPEG, PNG, HEIC on Apple platforms, and WebP on Android and Web. Supports `maxDimension`, contain/cover fitting, aspect-ratio crops, normalized crop rectangles, metadata stripping, and animation-preserving passthrough.
+- Typed `ExifMetadata` on every platform. `includeExif` reads metadata and writes it into re-encoded images on Apple platforms and Android; `stripMetadata` removes embedded metadata.
 - Video trimming on Android, iOS, and macOS.
 - JPEG thumbnails for images on every platform and for videos on Android, iOS, macOS, and Web.
-- Cache management with `clearCache`, `pruneCache`, `deleteAsset`, `saveAsset`, and Android `saveToGallery`.
-- Progress stream and picker cancellation.
+- Cache management with `cacheInfo`, `listCachedAssets`, `releaseAsset`/`PickedAsset.release`, `clearCache`, `pruneCache`, `deleteAsset`, `saveAsset`, streaming `saveAssetStream`, and Android `saveToGallery`.
+- Progress streams, per-operation handles (`PickOperation`, `ProcessingOperation`, `SaveOperation`), and picker cancellation.
+- True per-asset live streaming from native pick/capture through `PickAssetEvent.live`.
 - Android process-death recovery through `getPendingResult`.
-- Injectable `MediaPickerPlatform` and `FakeMediaPickerPlatform` for tests.
-- Chunked `openRead` and `readRange` reads plus typed `pickStream` events and `MediaSource` imports on every platform.
+- Injectable `MediaPickerPlatform`, optional capability interfaces (`MediaSourceProcessor`, `PickedAssetStreamer`, `AssetHandleResolver`, `CacheInspector`, `StreamingAssetSaver`, `MediaClipboardReader`, `AssetReleaser`), and `FakeMediaPickerPlatform` for tests.
+- Chunked `openRead` and `readRange` reads plus typed `pickStream` events, `MediaSource` imports, clipboard/drop adapters, and serializable `PickedAssetHandle`s on every platform.
+- Structured `MediaPickerException` with `operation`, `isRetryable`, and `details`.
 - Flutter and DartNative hosts on Android and iOS. The core package has no Flutter SDK dependency.
 
 ## Install
@@ -138,8 +140,9 @@ Web details:
 
 - `PickedAsset.path` is `null`. `PickedAsset.uri` is a `blob:` URL created by this package.
 - `PickedAsset.openRead()` slices the browser `Blob` one chunk at a time, and `readRange()` returns only the requested bytes. `readBytes()` still materializes the whole file, so use the chunked methods for large media. Import `package:nitro_media_picker/web.dart` to access the typed `web.Blob` (`asset.blob`) or original `web.File` (`asset.file`) directly.
-- `package:nitro_media_picker/web.dart` also adds `processWebFile(web.File, [options])`, `processWebBlob(web.Blob, {fileName, kind, options})`, and `WebFileMediaSource` / `WebBlobMediaSource` for `importMedia`. Use these with a custom input, drag and drop, paste, or a recorded `Blob` without converting to bytes first.
-- A passthrough pick keeps the original browser `File`; resized or re-encoded images expose the encoded `Blob` as `asset.blob` with `asset.file == null`. Commented `includeExif` reads at most a 256 KiB prefix for the JPEG EXIF subset.
+- `package:nitro_media_picker/web.dart` also adds `processWebFile(web.File, [options])`, `processWebBlob(web.Blob, {fileName, kind, options})`, `readWebClipboardMedia`, `droppedWebMediaSources`, `importDroppedWebMedia`, and `WebFileMediaSource` / `WebBlobMediaSource` for `importMedia`. Use these with a custom input, drag and drop, paste, or a recorded `Blob` without converting to bytes first.
+- A passthrough pick keeps the original browser `File`; resized or re-encoded images expose the encoded `Blob` as `asset.blob` with `asset.file == null`. Requested `includeExif` reads at most a 256 KiB prefix for the JPEG EXIF subset. Canvas re-encoding strips metadata unless passthrough is used, and `stripMetadata` forces re-encoding. Animated GIF/APNG/WebP transforms require `preserveAnimation: false`.
+- `cacheInfo` and `listCachedAssets` report tracked blob URLs, and `openAssetHandle` re-opens handles while the blob URL is still tracked.
 - `clearCache`, `pruneCache`, and `deleteAsset` revoke tracked blob URLs.
 - `saveAsset` starts a browser download named after `PickedAsset.fileName`.
 - `processFile` has no filesystem to read. Use `processBytes` for bytes or `processUri` for a fetchable URL.
@@ -291,26 +294,42 @@ final custom = MediaPicker(platform: MyPlatform());
 | --- | --- | --- |
 | `pickMedia([options])` | `pick` | Opens the system picker. Resolves with `PickResult.canceled()` when the user dismisses it. |
 | `pickMediaWithCancel(options, token)` | `pickWithCancel` | Like `pickMedia`, but a `PickCancelToken` can cancel the Dart wait. |
-| `pickMediaStream({options, cancelToken})` | `pickStream` | Opens the picker and emits typed `PickEvent`s: started, progress, asset, finished, canceled, or failed. |
+| `pickMediaStream({options, cancelToken})` | `pickStream` | Opens the picker and emits typed `PickEvent`s: started, progress, live/final asset events, finished, canceled, or failed. |
+| `startPickMedia([options])` | `startPick` | Starts a pick immediately and returns a `PickOperation` with broadcast events, result, and cancellation. |
 | `captureMedia([options])` | `capture` | Opens the camera UI for one photo or video. |
 | `captureMediaWithCancel(options, token)` | `captureWithCancel` | Like `captureMedia`, but a `PickCancelToken` can cancel the Dart wait. |
+| `startCaptureMedia([options])` | `startCapture` | Starts a capture immediately as a `PickOperation`. |
 | `getPendingResult({timeout})` | `getPendingResult` | Recovers an Android pick or capture after process death. Returns `null` on other platforms. |
 | `clearCache()` | `clearCache` | Deletes every cached file or blob URL and returns the count removed. |
+| `cacheInfo()` | `cacheInfo` | Returns `MediaCacheInfo` (`fileCount`, `totalBytes`, `oldest`, `newest`). |
+| `listCachedAssets()` | `listCachedAssets` | Lists `CachedAssetInfo` entries (`path`, `uri`, `fileName`, `sizeBytes`, `created`, `modified`). |
 | `pruneCache({maxAge, maxBytes})` | `pruneCache` | Applies age and size limits to the cache and returns `CachePruneResult`. |
 | `deleteAsset(asset)` | `deleteAsset` | Deletes one cached asset or revokes its blob URL. |
+| `releaseAsset(asset)` | `releaseAsset` | Runs an asset's release hook (and optional platform `AssetReleaser`). |
 | `saveAsset(asset, {path})` | `saveAsset` | Copies the asset on native platforms or starts a download on Web. |
+| `saveAssetStream(asset, {path, chunkSize, cancelToken})` | `saveAssetStream` | Streams a native file copy with byte progress and cancellation; returns a `SaveOperation`. |
 | `saveToGallery(asset)` | `saveToGallery` | Copies the asset into the system gallery or photo library on Android. |
 | `cancelActivePicker()` | `cancelActivePicker` | Dismisses the picker or camera that this package opened in the current process. |
 | `processFile(path, [options])` | `processFile` | Runs a copy of an image or video file through the processing pipeline. Native only. |
+| `startProcessFile(path, [options])` | `startProcessFile` | Starts file processing as a `ProcessingOperation`. |
 | `processUri(uri, [options])` | `processUri` | Runs a URI through the processing pipeline. Native accepts `file://` URIs and paths. Web fetches the URL. |
+| `startProcessUri(uri, [options])` | `startProcessUri` | Starts URI processing as a `ProcessingOperation`. |
 | `processBytes(data, fileExtension, [options])` | `processBytes` | Runs encoded image bytes through the processing pipeline. |
+| `startProcessBytes(data, fileExtension, [options])` | `startProcessBytes` | Starts bytes processing as a `ProcessingOperation`. |
 | `importMedia(source, [options])` | `importMedia` | Runs a `MediaSource` through the processing pipeline across platforms. |
+| `startImportMedia(source, [options])` | `startImportMedia` | Starts a source import as a `ProcessingOperation`. |
+| `importMediaList(sources, [options])` | `importMediaList` | Imports several sources in order. |
+| `readClipboardMedia({fileName, kind})` | `readClipboardMedia` | Reads a clipboard media source where supported (Web); returns `null` when none. |
+| `importClipboard([options, fileName, kind])` | `importClipboard` | Reads and imports the first clipboard media item. |
+| `openAssetHandle(handle)` | `openAssetHandle` | Re-opens a `PickedAssetHandle` from a serialized map. |
 | `generateThumbnail(asset, {maxDimension, at, quality})` | `generateThumbnail` | Returns JPEG thumbnail bytes for an image or video asset. |
 | `progress` | `progress` | Returns the `Stream<PickProgress>` for the current or last operation. |
 | `mediaPickerCapabilities` | `capabilities` | Returns the cached or queried `MediaPickerCapabilities`. |
 | `refreshMediaPickerCapabilities()` | `refreshCapabilities` | Clears the capability cache and queries the backend again. |
 
 `MediaPicker(platform: ...)` and `debugSetMediaPickerPlatform(platform)` accept a custom `MediaPickerPlatform`. Pass `null` to `debugSetMediaPickerPlatform` to restore the real backend.
+
+Platform backends can additionally implement optional capability interfaces from `src/platform.dart`: `MediaSourceProcessor` (custom sources), `PickedAssetStreamer` (live assets during pick/capture), `AssetHandleResolver` (serialized asset handles), `CacheInspector` (`cacheInfo`/`listCachedAssets`), `StreamingAssetSaver` (`saveAssetStream`), `MediaClipboardReader`, and `AssetReleaser`. Existing `MediaPickerPlatform` implementations remain source-compatible because the facade checks for these interfaces at runtime.
 
 ### Options
 
@@ -324,12 +343,20 @@ Shared by picking, camera capture, and post-processing.
 | --- | --- | --- | --- |
 | `maxWidth` | `int?` | `null` | Scales images down to fit this width in pixels. Images are never upscaled. |
 | `maxHeight` | `int?` | `null` | Scales images down to fit this height in pixels. Images are never upscaled. |
+| `maxDimension` | `int?` | `null` | Shorthand that caps the longest side. Effective width/height are the tighter of this and `maxWidth`/`maxHeight`. |
+| `fit` | `ImageFit` | `ImageFit.contain` | `contain` fits the image inside the box; `cover` scales to fill the `maxWidth` × `maxHeight` box and center-crops overflow. |
+| `aspectRatio` | `double?` | `null` | Center-crops the image to this width divided by height ratio (for example `1` for square). Must be positive and finite. |
+| `crop` | `CropRect?` | `null` | Normalized crop rectangle (`left`, `top`, `right`, `bottom` in 0..1) in displayed orientation, applied before resizing. |
 | `quality` | `double` | `0.85` | Encoder quality from 0 to 1. Used when an image is re-encoded. |
 | `format` | `OutputFormat` | `OutputFormat.original` | Output format for images. |
 | `includeExif` | `bool` | `false` | Reads typed metadata into `PickedAsset.exif` and writes metadata into re-encoded images where supported. Passthrough copies keep the original bytes and metadata. |
+| `stripMetadata` | `bool` | `false` | Removes embedded metadata from the output. Forces re-encoding instead of passthrough. |
+| `preserveAnimation` | `bool` | `true` | Keeps animated GIF, APNG, and WebP frames on passthrough. Transforms that would flatten an animated source throw `E_UNSUPPORTED_OPERATION` while true; set `false` to flatten to the first frame. |
 | `maxVideoDuration` | `Duration?` | `null` | Trims videos to this duration. Requires `supportsVideoTrimming`. |
 
-`MediaProcessingOptions.none` has no resize, no re-encode, no metadata read, and no video trim. `isPassthrough` is true when `format` is `OutputFormat.original` and neither size limit is set.
+`MediaProcessingOptions.none` has no resize, no re-encode, no metadata read, and no video trim. `isPassthrough` is true when `format` is `OutputFormat.original`, neither effective size limit is set, `fit` is `contain`, and `aspectRatio`, `crop`, and `stripMetadata` are unset.
+
+`ImageFit` values are `contain` and `cover`. `CropRect` has `left`, `top`, `right`, `bottom`, `width`, `height`, `toJson()`, and `CropRect.fromJson()`; coordinates must satisfy `0 <= left < right <= 1` and `0 <= top < bottom <= 1`.
 
 `OutputFormat` values are `original`, `jpeg`, `png`, `heic`, and `webp`.
 
@@ -404,6 +431,8 @@ A pre-canceled token fails before the picker opens. When a wait is canceled whil
 - `openRead({int? start, int? end, int chunkSize = PickedAsset.defaultChunkSize})`: streams the asset in `Uint8List` chunks of at most `chunkSize` bytes. `start` is inclusive, `end` is exclusive, and both default to the full file. Native platforms read the cache file incrementally; Web slices the browser `Blob` incrementally without loading the whole file into Dart memory. Invalid ranges or a non-positive `chunkSize` throw `MediaPickerException` with `E_INVALID_OPTIONS`.
 - `readRange(int start, [int? end])`: reads only the requested byte range into a `Uint8List`, using the same streaming primitives. Returns an empty list for an empty range.
 - `pipeTo(StreamSink<List<int>> sink)`: streams the asset chunks into an existing sink without loading the whole file into memory. The sink is not closed.
+- `release()` / `dispose()`: explicitly deletes the cached file on native platforms or revokes the blob URL on Web. Safe to call more than once.
+- `toHandle()`: returns a serializable `PickedAssetHandle` for isolates or background workers. `PickedAssetHandle.fromJson()` / `toJson()` round-trip it; pass it to `MediaPicker.openAssetHandle` to rebuild an asset. Native handles point at the cached file path, Web handles at the tracked `blob:` URL while it is cached.
 - On Web only, `import 'package:nitro_media_picker/web.dart'` adds `asset.blob` (`web.Blob?`) and `asset.file` (`web.File?`, present when the original picked file is returned untouched) for custom chunking or DOM integration.
 
 #### ExifMetadata
@@ -454,8 +483,11 @@ Every failure throws `MediaPickerException` with these fields:
 - `code`: one of the values in `MediaPickerErrorCode`.
 - `message`: a human-readable description.
 - `cause`: the original platform exception when one was mapped. Otherwise `null`.
+- `operation`: the failed operation label from `MediaPickerErrorOperation` (`pick`, `capture`, `process`, `importMedia`, `saveAsset`, `saveToGallery`, `thumbnail`, `cache`, `cancel`, `release`, `openHandle`, `clipboard`, `capabilities`), or `null` when unknown.
+- `isRetryable`: true for transient failures (`E_BUSY`, `E_PROCESSING_FAILED`, `E_PRESENTATION_FAILED`, `E_UNKNOWN`) unless explicitly overridden.
+- `details`: optional structured context such as the offending path, URI, or format.
 
-`isUnsupported` is true for `E_UNSUPPORTED_OPERATION`, `E_UNSUPPORTED_FORMAT`, `E_CAMERA_UNAVAILABLE`, and `E_NOT_IMPLEMENTED`.
+`isUnsupported` is true for `E_UNSUPPORTED_OPERATION`, `E_UNSUPPORTED_FORMAT`, `E_CAMERA_UNAVAILABLE`, and `E_NOT_IMPLEMENTED`. `isCanceled` and `isPermissionDenied` are convenience checks; `withOperation(operation)` returns a tagged copy.
 
 | Code | Cause |
 | --- | --- |
@@ -526,9 +558,16 @@ Future<PickedAsset> importMedia(
 - `PathMediaSource(String path)`: local filesystem path on native platforms; Web throws `E_UNSUPPORTED_OPERATION`.
 - `UriMediaSource(String uri)`: `file://` URIs and bare paths on native platforms; blob, HTTP, and HTTPS URLs on Web.
 - `BytesMediaSource(Uint8List bytes, String fileExtension)`: in-memory encoded image bytes on every platform.
+- `ClipboardMediaSource(Uint8List bytes, String fileExtension, {String? fileName})`: clipboard bytes imported through the same pipeline as `BytesMediaSource`. On Web, `readClipboardMedia()`/`readWebClipboardMedia()` pull a clipboard image item directly through the browser Clipboard API.
 - `WebFileMediaSource(web.File file)` and `WebBlobMediaSource(web.Blob blob, {String? fileName, MediaKind? kind})`: Web-only browser objects from `package:nitro_media_picker/web.dart`. They pass the original `File` or `Blob` into the pipeline without reading all bytes into Dart first.
 
 Unknown `MediaSource` subclasses throw `E_UNSUPPORTED_OPERATION` unless the active platform opts into `MediaSourceProcessor`.
+
+Clipboard and drop helpers in `package:nitro_media_picker/web.dart`:
+
+- `readWebClipboardMedia({fileName, kind})`: returns a `WebBlobMediaSource` for a clipboard image/video item, or `null` when none. Requires a secure context and a user gesture.
+- `droppedWebMediaSources(web.DataTransfer transfer)`: converts dropped browser files into `WebFileMediaSource` values.
+- `importDroppedWebMedia(transfer, [options])`: imports every dropped file in order with `importMediaList`.
 
 #### pickStream
 
@@ -540,6 +579,18 @@ Stream<PickEvent> pickStream({
 ```
 
 Emits `PickStarted`, zero or more `PickProgressEvent`s from platform progress, one `PickAssetEvent` per asset in result order, then `PickFinished`. Cancellation via `cancelToken` or canceling the stream subscription emits `PickCanceled`. Errors emit `PickFailed` and close the stream.
+
+Native pick/capture also emits live `PickAssetEvent`s while processing runs (`live: true`, `total: 0`, arrival-order `index`). Final result events skip assets already emitted live; `PickFinished` always carries the complete ordered `PickResult`.
+
+#### Operations
+
+Per-operation handles start work eagerly and expose streams plus cancellation:
+
+- `startPick([options])` / `startCapture([options])` return `PickOperation` (`options`, `isCapture`, `cancelToken`, broadcast `events`, `result`, `cancel()`, `isCanceled`).
+- `startProcessFile`, `startProcessUri`, `startProcessBytes`, `startImportMedia` return `ProcessingOperation` (`source`, `options`, `cancelToken`, broadcast `progress` of `TransferProgress`, `result`, `cancel()`, `isCanceled`).
+- `saveAssetStream(asset, {path, chunkSize, cancelToken})` returns `SaveOperation` (`asset`, broadcast `progress`, `result`, `cancelToken`, `cancel()`). Native copies stream through `openRead` into a temp file and rename into place; cancellation leaves no partial destination.
+
+`TransferProgress` has `completed`, `total`, and `fraction`.
 
 #### generateThumbnail
 
@@ -578,6 +629,18 @@ At least one limit is required. `maxAge` must be positive when set. `maxBytes` m
 
 `maxBytes: 0` removes every remaining cached file. On Web, the same rules apply to tracked object URLs. Returns `CachePruneResult(removedFiles, freedBytes)`.
 
+#### cacheInfo and listCachedAssets
+
+`cacheInfo()` returns `MediaCacheInfo` (`fileCount`, `totalBytes`, `oldest`, `newest`). `listCachedAssets()` returns `CachedAssetInfo` entries (`path`, `uri`, `fileName`, `sizeBytes`, `created`, `modified`), oldest first. Native platforms list the Nitro `cacheDirectory()` folder; Web lists tracked blob URLs.
+
+#### release and releaseAsset
+
+`PickedAsset.release()` / `dispose()` deletes its cached file or revokes its blob URL. `MediaPicker.releaseAsset(asset)` calls that hook and any platform `AssetReleaser`. Releasing more than once is safe.
+
+#### archive handles
+
+`PickedAsset.toHandle()` creates a `PickedAssetHandle` with `version`, `path`, `uri`, `kind`, dimensions, size, name, duration, and `assetId`. `toJson()`/`fromJson()` serialize it across isolates. `openAssetHandle(handle)` rebuilds readers on native platforms from the cached path or on Web from the tracked blob URL; missing assets throw `E_PROCESSING_FAILED` with operation `openHandle`.
+
 #### deleteAsset
 
 Deletes one cached file on native platforms or revokes one blob URL on Web. Deleting the same asset again does nothing.
@@ -589,6 +652,19 @@ Future<void> saveAsset(PickedAsset asset, {String? path});
 ```
 
 Native platforms copy the cache file to `path` and create missing parent directories. `path` is required and a missing value throws `E_INVALID_OPTIONS`. On Web, `path` is ignored and the browser downloads the asset with `asset.fileName` as the suggested name. The cached asset stays valid.
+
+#### saveAssetStream
+
+```dart
+SaveOperation saveAssetStream(
+  PickedAsset asset, {
+  String? path,
+  int chunkSize = PickedAsset.defaultChunkSize,
+  PickCancelToken? cancelToken,
+});
+```
+
+Native streams chunks from `openRead` to a temporary file with `TransferProgress` updates and atomic rename; canceling removes the temporary file and completes with `E_CANCELED`. Web reports progress around the download anchor. Invalid `chunkSize` or `path` throws `E_INVALID_OPTIONS`.
 
 #### saveToGallery
 
@@ -638,11 +714,11 @@ final picker = MediaPicker(platform: fake);
 
 `FakeMediaPickerPlatform.fakeAsset(...)` builds a `PickedAsset` backed by an in-memory byte reader.
 
-Constructor fields can be changed between calls: `capabilitiesValue`, `pickResult`, `captureResult`, `pendingResult`, `hasPendingPickValue`, `thumbnailResult`, `clearCacheResult`, `pruneResult`, `saveToGalleryResult`, `cancelResult`, `processedAsset`, and `uriError`.
+Constructor fields can be changed between calls: `capabilitiesValue`, `pickResult`, `captureResult`, `pendingResult`, `hasPendingPickValue`, `thumbnailResult`, `clearCacheResult`, `pruneResult`, `saveToGalleryResult`, `cancelResult`, `processedAsset`, `uriError`, `resolvedAsset`, `cacheInfoValue`, `cachedAssetsValue`, and `clipboardMedia`.
 
 Recorded state includes `capabilitiesCalls`, `lastPickOptions`, `lastCaptureOptions`, `lastPendingTimeout`, `lastProcessingOptions`, `lastProcessFile`, `lastProcessUri`, `lastProcessedBytes`, `lastProcessedExtension`, `lastSavedPath`, `deletedAssets`, `savedAssets`, `thumbnailAssets`, `lastThumbnailMaxDimension`, `lastThumbnailTimeMs`, `lastPruneMaxAge`, `lastPruneMaxBytes`, `galleryAssets`, and `cancelActivePickerCalls`.
 
-Call `emitProgress(event)` to push a `PickProgress` into `progress`.
+Call `emitProgress(event)` to push a `PickProgress` into `progress` and `emitPickedAsset(asset)` to push a live asset into `pickedAssets`. The fake implements the optional capability interfaces, so `cacheInfo`, `listCachedAssets`, `openAssetHandle`, `saveAssetStream`, `readClipboardMedia`, and live pick events work in unit tests.
 
 ## Performance and architecture
 
@@ -660,7 +736,7 @@ Dart code splits the package into a facade, a platform contract, and two backend
 - `lib/src/backend_native.dart` maps Dart calls to `NitroMediaPicker` and the platform implementations in Kotlin, Swift, and C++.
 - `lib/src/backend_web.dart` implements the Web backend with `package:web` and browser APIs. It never loads the native library.
 
-The native spec is `lib/src/nitro_media_picker.native.dart`. Nitro generates the Dart, Kotlin, Swift, and C++ bridge code. Native methods marked `@nitroNativeAsync` run off the UI thread and post their result to a Dart port. The facade caches `MediaPickerCapabilities` so each call does not repeat capability queries.
+The native spec is `lib/src/nitro_media_picker.native.dart`. Nitro generates the Dart, Kotlin, Swift, and C++ bridge code. Native methods marked `@nitroNativeAsync` run off the UI thread and post their result to a Dart port. The facade caches `MediaPickerCapabilities` so each call does not repeat capability queries. Native pickers emit each finished asset on the `onPickedAsset` Nitro stream so `pickStream`/`PickOperation` can forward live `PickAssetEvent`s before the full result returns.
 
 ### Fast path
 
@@ -748,7 +824,7 @@ dart test test/models_test.dart
 cd example && flutter analyze && cd ..
 ```
 
-The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 50 tests. They cover option validation, presets, value semantics, `ExifMetadata` normalization, capability gating, pending-result states, chunked `openRead`, `readRange`, `pipeTo`, `importMedia` sources, `pickStream` events and cancellation, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
+The core tests use `package:test`, so `dart test` runs them without Flutter. `test/models_test.dart` contains 59 tests. They cover option validation (including `maxDimension`, `fit`, `aspectRatio`, `CropRect`, `stripMetadata`, and `preserveAnimation`), presets, value semantics, `ExifMetadata` normalization, structured errors, capability gating, pending-result states, chunked `openRead`, `readRange`, `pipeTo`, `importMedia` sources, clipboard sources, `pickStream` events and cancellation, live asset deduplication, per-operation handles, streaming saves, asset handles, release callbacks, cache inspection, thumbnails, asset management, the progress stream, cancellation, and the `MediaPicker` facade against `FakeMediaPickerPlatform`.
 
 ### Browser tests
 
@@ -759,7 +835,7 @@ dart test -p chrome test/web_backend_test.dart
 dart test -p chrome -c dart2wasm test/web_backend_test.dart
 ```
 
-The browser suite contains 21 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processWebFile`, `processWebBlob`, `WebFileMediaSource`, `WebBlobMediaSource`, `processUri`, blob URL cache tracking, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
+The browser suite contains 27 tests that run the real Web backend in headless Chrome. They cover canvas resizing, passthrough copies, WebP encoding, JPEG EXIF parsing, `maxDimension`/contain/cover/aspect/crop geometry, metadata stripping, animated GIF preservation, `openRead` Blob-slice streaming, `readRange`, typed `web.File` and `web.Blob` access, `processWebFile`, `processWebBlob`, `WebFileMediaSource`, `WebBlobMediaSource`, `processUri`, blob URL cache tracking, `cacheInfo`, `listCachedAssets`, release, serialized handles, streaming saves, drop adapters, `pruneCache`, `deleteAsset`, `processFile` errors, image thumbnails, and video thumbnails from a recorded WebM clip.
 
 ### Native integration tests
 
@@ -772,7 +848,7 @@ flutter test integration_test/media_picker_test.dart -d <ios-simulator-udid>
 flutter test integration_test/media_picker_test.dart -d emulator-5554
 ```
 
-List simulators and Android devices with `flutter devices`. The suite has 22 tests and covers resizing, passthrough copies, HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `importMedia` for bytes, path, and URI sources, chunked `openRead` and `readRange`, `generateThumbnail`, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
+List simulators and Android devices with `flutter devices`. The suite has 26 tests and covers resizing, passthrough copies, rich processing options (`maxDimension`, contain/cover, aspect ratio, crop, metadata stripping, animation preservation), HEIC and WebP gating, EXIF read and write, `processFile`, `processUri`, `processBytes`, `importMedia` for bytes, path, and URI sources, chunked `openRead` and `readRange`, `ProcessingOperation` progress, `generateThumbnail`, cache inspection, serialized asset handles, release, streaming saves with progress and cancellation, structured error operations, video trimming, video frame extraction, `deleteAsset`, `saveAsset`, `clearCache`, `pruneCache`, `saveToGallery`, the native progress stream, validation, and error paths over the Nitro FFI bridge.
 
 The Android run also processes `example/assets/large_6000x5000.jpg`, a 30 MP image. It checks that the 96 MB decoded-bitmap budget produces a 3000 by 2500 result. Other platforms skip that test.
 

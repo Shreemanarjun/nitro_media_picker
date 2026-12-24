@@ -62,7 +62,7 @@ class MediaPicker {
   /// requested (see [MediaPickerCapabilities]).
   Future<PickResult> pick([
     PickMediaOptions options = const PickMediaOptions(),
-  ]) => _pick(options, null);
+  ]) => _tagged(MediaPickerErrorOperation.pick, () => _pick(options, null));
 
   /// Like [pick], but [cancelToken] can cancel the Dart-side wait.
   ///
@@ -72,7 +72,26 @@ class MediaPicker {
   Future<PickResult> pickWithCancel(
     PickMediaOptions options,
     PickCancelToken cancelToken,
-  ) => _pick(options, cancelToken);
+  ) => _tagged(
+    MediaPickerErrorOperation.pick,
+    () => _pick(options, cancelToken),
+  );
+
+  /// Starts a pick immediately and returns a [PickOperation] with its event
+  /// stream, result future, and cancel token.
+  ///
+  /// Unlike [pickStream], the operation starts without waiting for a listener
+  /// on its broadcast [PickOperation.events] stream.
+  PickOperation startPick([
+    PickMediaOptions options = const PickMediaOptions(),
+  ]) {
+    final token = PickCancelToken();
+    return _startPickOperation(
+      options: options,
+      cancelToken: token,
+      isCapture: false,
+    );
+  }
 
   Future<PickResult> _pick(
     PickMediaOptions options,
@@ -101,7 +120,8 @@ class MediaPicker {
   /// [MediaPickerCapabilities.canCapture] is false.
   Future<PickResult> capture([
     CaptureMediaOptions options = const CaptureMediaOptions(),
-  ]) => _capture(options, null);
+  ]) =>
+      _tagged(MediaPickerErrorOperation.capture, () => _capture(options, null));
 
   /// Like [capture], but [cancelToken] can cancel the Dart-side wait.
   ///
@@ -111,7 +131,23 @@ class MediaPicker {
   Future<PickResult> captureWithCancel(
     CaptureMediaOptions options,
     PickCancelToken cancelToken,
-  ) => _capture(options, cancelToken);
+  ) => _tagged(
+    MediaPickerErrorOperation.capture,
+    () => _capture(options, cancelToken),
+  );
+
+  /// Starts a capture immediately and returns a [PickOperation] with its event
+  /// stream, result future, and cancel token.
+  PickOperation startCapture([
+    CaptureMediaOptions options = const CaptureMediaOptions(),
+  ]) {
+    final token = PickCancelToken();
+    return _startPickOperation(
+      options: options,
+      cancelToken: token,
+      isCapture: true,
+    );
+  }
 
   Future<PickResult> _capture(
     CaptureMediaOptions options,
@@ -177,7 +213,8 @@ class MediaPicker {
   ///
   /// Assets already handed out stop being valid: cached files are deleted,
   /// web object URLs stop resolving.
-  Future<int> clearCache() => _platform.clearCache();
+  Future<int> clearCache() =>
+      _tagged(MediaPickerErrorOperation.cache, () => _platform.clearCache());
 
   /// Removes cached files older than [maxAge] and then the oldest remaining
   /// files until the cache is at most [maxBytes] bytes.
@@ -205,11 +242,29 @@ class MediaPicker {
         'maxBytes must be zero or more',
       );
     }
-    return _platform.pruneCache(maxAge: maxAge, maxBytes: maxBytes);
+    return _tagged(
+      MediaPickerErrorOperation.cache,
+      () => _platform.pruneCache(maxAge: maxAge, maxBytes: maxBytes),
+    );
   }
 
   /// Deletes one asset written by this package. Deleting twice is a no-op.
-  Future<void> deleteAsset(PickedAsset asset) => _platform.deleteAsset(asset);
+  Future<void> deleteAsset(PickedAsset asset) => _tagged(
+    MediaPickerErrorOperation.release,
+    () => _platform.deleteAsset(asset),
+  );
+
+  /// Explicitly releases [asset] through its backend release hook, or through
+  /// the platform's [AssetReleaser] when the asset has none. Safe to call more
+  /// than once.
+  Future<void> releaseAsset(PickedAsset asset) =>
+      _tagged(MediaPickerErrorOperation.release, () async {
+        await asset.release();
+        final platform = _platform;
+        if (platform is AssetReleaser) {
+          await (platform as AssetReleaser).releaseAsset(asset);
+        }
+      });
 
   /// Copies [asset] into the system gallery or photo library.
   ///
@@ -224,7 +279,10 @@ class MediaPicker {
         'Saving to the gallery is not supported on ${caps.platform}',
       );
     }
-    return _platform.saveToGallery(asset);
+    return _tagged(
+      MediaPickerErrorOperation.saveToGallery,
+      () => _platform.saveToGallery(asset),
+    );
   }
 
   /// Dismisses the picker or camera opened by this package in this process.
@@ -240,8 +298,111 @@ class MediaPicker {
   /// parent directories. On Web, [path] is ignored and the browser downloads
   /// the asset under [PickedAsset.fileName]. The original cached asset is
   /// untouched.
-  Future<void> saveAsset(PickedAsset asset, {String? path}) =>
-      _platform.saveAsset(asset, path: path);
+  Future<void> saveAsset(PickedAsset asset, {String? path}) => _tagged(
+    MediaPickerErrorOperation.saveAsset,
+    () => _platform.saveAsset(asset, path: path),
+  );
+
+  /// Saves a copy of [asset] with chunked byte progress and Dart-side
+  /// cancellation.
+  ///
+  /// Native platforms stream through [PickedAsset.openRead] into a temporary
+  /// file and rename it into place. Web reports progress around the browser
+  /// download anchor. Cancellation throws `E_CANCELED` and leaves no partial
+  /// destination file on native platforms.
+  SaveOperation saveAssetStream(
+    PickedAsset asset, {
+    String? path,
+    int chunkSize = PickedAsset.defaultChunkSize,
+    PickCancelToken? cancelToken,
+  }) {
+    final token = cancelToken ?? PickCancelToken();
+    final controller = StreamController<TransferProgress>.broadcast();
+    final completer = Completer<void>();
+
+    Future<void> run() async {
+      try {
+        if (token.isCanceled) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'The save was canceled before it started',
+            operation: MediaPickerErrorOperation.saveAsset,
+          );
+        }
+        if (chunkSize <= 0) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.invalidOptions,
+            'chunkSize must be greater than zero',
+            operation: MediaPickerErrorOperation.saveAsset,
+          );
+        }
+        if (token.isCanceled) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'The save was canceled',
+            operation: MediaPickerErrorOperation.saveAsset,
+          );
+        }
+        final platform = _platform;
+        if (platform is StreamingAssetSaver) {
+          await (platform as StreamingAssetSaver).saveAssetStream(
+            asset,
+            path: path,
+            chunkSize: chunkSize,
+            onProgress: (completed, total) {
+              if (!controller.isClosed) {
+                controller.add(
+                  TransferProgress(completed: completed, total: total),
+                );
+              }
+            },
+            cancelToken: token,
+          );
+        } else {
+          if (!controller.isClosed) {
+            controller.add(
+              TransferProgress(completed: 0, total: asset.fileSize),
+            );
+          }
+          await platform.saveAsset(asset, path: path);
+          if (token.isCanceled) {
+            throw const MediaPickerException(
+              MediaPickerErrorCode.canceled,
+              'The save was canceled',
+              operation: MediaPickerErrorOperation.saveAsset,
+            );
+          }
+          if (!controller.isClosed) {
+            controller.add(
+              TransferProgress(
+                completed: asset.fileSize,
+                total: asset.fileSize,
+              ),
+            );
+          }
+        }
+        if (!completer.isCompleted) completer.complete();
+      } on MediaPickerException catch (e) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            e.withOperation(MediaPickerErrorOperation.saveAsset),
+          );
+        }
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      } finally {
+        if (!controller.isClosed) await controller.close();
+      }
+    }
+
+    Future.microtask(run);
+    return SaveOperation.internal(
+      asset: asset,
+      progress: controller.stream,
+      result: completer.future,
+      cancelToken: token,
+    );
+  }
 
   /// Runs a copy of the image file at [path] through the same processing
   /// pipeline as a picked image. The original file is never modified.
@@ -251,13 +412,21 @@ class MediaPicker {
   Future<PickedAsset> processFile(
     String path, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
-  ]) async {
+  ]) => _tagged(MediaPickerErrorOperation.process, () async {
     final validated = validateProcessingOptions(options);
     final caps = await capabilities;
     _requireFormat(caps, validated.format);
     _requireVideoTrimming(caps, validated);
     return _platform.processFile(path, validated);
-  }
+  });
+
+  /// Starts [processFile] immediately and returns a [ProcessingOperation] with
+  /// progress, result, and Dart-side cancellation.
+  ProcessingOperation startProcessFile(
+    String path, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) =>
+      _startProcessing(options: options, run: () => processFile(path, options));
 
   /// Runs the resource at [uri] through the same processing pipeline as a
   /// picked image or video.
@@ -267,13 +436,19 @@ class MediaPicker {
   Future<PickedAsset> processUri(
     String uri, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
-  ]) async {
+  ]) => _tagged(MediaPickerErrorOperation.process, () async {
     final validated = validateProcessingOptions(options);
     final caps = await capabilities;
     _requireFormat(caps, validated.format);
     _requireVideoTrimming(caps, validated);
     return _platform.processUri(uri, validated);
-  }
+  });
+
+  /// Starts [processUri] immediately as a [ProcessingOperation].
+  ProcessingOperation startProcessUri(
+    String uri, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) => _startProcessing(options: options, run: () => processUri(uri, options));
 
   /// Runs encoded image [data] through the same pipeline as a picked image.
   /// Pass the format in [fileExtension], for example `jpg` or `png`.
@@ -281,26 +456,36 @@ class MediaPicker {
     Uint8List data,
     String fileExtension, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
-  ]) async {
+  ]) => _tagged(MediaPickerErrorOperation.process, () async {
     final validated = validateProcessingOptions(options);
     final caps = await capabilities;
     _requireFormat(caps, validated.format);
     return _platform.processBytes(data, fileExtension, validated);
-  }
+  });
+
+  /// Starts [processBytes] immediately as a [ProcessingOperation].
+  ProcessingOperation startProcessBytes(
+    Uint8List data,
+    String fileExtension, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) => _startProcessing(
+    options: options,
+    run: () => processBytes(data, fileExtension, options),
+  );
 
   /// Imports media from [source] through the same processing pipeline.
   ///
   /// [PathMediaSource] uses [processFile] on native platforms.
   /// [UriMediaSource] uses [processUri] on every platform. [BytesMediaSource]
-  /// uses [processBytes] on every platform. Web accepts
-  /// `WebFileMediaSource` and `WebBlobMediaSource` from
+  /// and [ClipboardMediaSource] use [processBytes] on every platform. Web
+  /// accepts `WebFileMediaSource` and `WebBlobMediaSource` from
   /// `package:nitro_media_picker/web.dart` without loading the file bytes into
   /// Dart first. Unknown source types throw `E_UNSUPPORTED_OPERATION` when the
   /// active platform does not implement [MediaSourceProcessor].
   Future<PickedAsset> importMedia(
     MediaSource source, [
     MediaProcessingOptions options = MediaProcessingOptions.none,
-  ]) async {
+  ]) => _tagged(MediaPickerErrorOperation.importMedia, () async {
     final validated = validateProcessingOptions(options);
     final caps = await capabilities;
     _requireFormat(caps, validated.format);
@@ -318,6 +503,13 @@ class MediaPicker {
         validated,
       );
     }
+    if (source is ClipboardMediaSource) {
+      return _platform.processBytes(
+        source.bytes,
+        source.fileExtension,
+        validated,
+      );
+    }
     final platform = _platform;
     if (platform is MediaSourceProcessor) {
       final processor = platform as MediaSourceProcessor;
@@ -326,8 +518,110 @@ class MediaPicker {
     throw MediaPickerException(
       MediaPickerErrorCode.unsupportedOperation,
       'This media source is not supported on ${caps.platform}',
+      details: {'source': source.runtimeType.toString()},
     );
-  }
+  });
+
+  /// Starts [importMedia] immediately as a [ProcessingOperation].
+  ProcessingOperation startImportMedia(
+    MediaSource source, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) => _startProcessing(
+    source: source,
+    options: options,
+    run: () => importMedia(source, options),
+  );
+
+  /// Imports several sources in order. Used for multi-file drops.
+  Future<List<PickedAsset>> importMediaList(
+    List<MediaSource> sources, [
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+  ]) => _tagged(MediaPickerErrorOperation.importMedia, () async {
+    final out = <PickedAsset>[];
+    for (final source in sources) {
+      out.add(await importMedia(source, options));
+    }
+    return List.unmodifiable(out);
+  });
+
+  /// Reads a media source from the system clipboard where the backend supports
+  /// it, or returns `null` when the clipboard has no media.
+  ///
+  /// Web implements this through the browser Clipboard API, which requires a
+  /// secure context and a user gesture. Native platforms throw
+  /// `E_UNSUPPORTED_OPERATION`; pass clipboard bytes with
+  /// [ClipboardMediaSource] instead.
+  Future<MediaSource?> readClipboardMedia({
+    String? fileName,
+    MediaKind? kind,
+  }) => _tagged(MediaPickerErrorOperation.clipboard, () async {
+    final platform = _platform;
+    if (platform is MediaClipboardReader) {
+      return (platform as MediaClipboardReader).readClipboardMedia(
+        fileName: fileName,
+        kind: kind,
+      );
+    }
+    throw MediaPickerException(
+      MediaPickerErrorCode.unsupportedOperation,
+      'Reading media from the system clipboard is not supported on this platform',
+    );
+  });
+
+  /// Reads the clipboard with [readClipboardMedia] and imports the first media
+  /// item, or returns `null` when the clipboard has no media.
+  Future<PickedAsset?> importClipboard([
+    MediaProcessingOptions options = MediaProcessingOptions.none,
+    String? fileName,
+    MediaKind? kind,
+  ]) => _tagged(MediaPickerErrorOperation.clipboard, () async {
+    final source = await readClipboardMedia(fileName: fileName, kind: kind);
+    if (source == null) return null;
+    return importMedia(source, options);
+  });
+
+  /// Re-opens an asset from a serialized [PickedAssetHandle].
+  ///
+  /// Native platforms rebuild readers for the cached file at
+  /// [PickedAssetHandle.path]. Web resolves the tracked `blob:` URL while it
+  /// is still cached. Missing or released assets throw `E_PROCESSING_FAILED`.
+  Future<PickedAsset> openAssetHandle(PickedAssetHandle handle) =>
+      _tagged(MediaPickerErrorOperation.openHandle, () async {
+        final platform = _platform;
+        if (platform is AssetHandleResolver) {
+          return (platform as AssetHandleResolver).openAssetHandle(handle);
+        }
+        throw MediaPickerException(
+          MediaPickerErrorCode.unsupportedOperation,
+          'Opening serialized asset handles is not supported on this platform',
+        );
+      });
+
+  /// Returns a summary of files currently in the package cache.
+  Future<MediaCacheInfo> cacheInfo() =>
+      _tagged(MediaPickerErrorOperation.cache, () async {
+        final platform = _platform;
+        if (platform is CacheInspector) {
+          return (platform as CacheInspector).cacheInfo();
+        }
+        throw MediaPickerException(
+          MediaPickerErrorCode.unsupportedOperation,
+          'Cache inspection is not supported by this backend',
+        );
+      });
+
+  /// Lists every file currently tracked in the package cache, oldest first.
+  Future<List<CachedAssetInfo>> listCachedAssets() =>
+      _tagged(MediaPickerErrorOperation.cache, () async {
+        final platform = _platform;
+        if (platform is CacheInspector) {
+          return (platform as CacheInspector).listCachedAssets();
+        }
+        throw MediaPickerException(
+          MediaPickerErrorCode.unsupportedOperation,
+          'Cache inspection is not supported by this backend',
+        );
+      });
 
   /// Opens the picker and emits typed [PickEvent]s until the operation ends.
   ///
@@ -343,6 +637,7 @@ class MediaPicker {
     final effectiveToken = cancelToken ?? PickCancelToken();
     late final StreamController<PickEvent> controller;
     StreamSubscription<PickProgress>? progressSub;
+    StreamSubscription<PickedAsset>? liveSub;
     var finished = false;
     void emit(PickEvent event) {
       if (!controller.isClosed) controller.add(event);
@@ -352,6 +647,14 @@ class MediaPicker {
       try {
         emit(PickStarted(options));
         progressSub = progress.listen((p) => emit(PickProgressEvent(p)));
+        Set<String> liveEmitted = const <String>{};
+        if (_platform is PickedAssetStreamer) {
+          final live = _trackLiveAssets(
+            (asset, index) => emit(PickAssetEvent(asset, index, 0, live: true)),
+          );
+          liveSub = live.subscription;
+          liveEmitted = live.emitted;
+        }
         final result = await pickWithCancel(options, effectiveToken);
         if (result.canceled) {
           emit(PickFinished(result));
@@ -359,7 +662,9 @@ class MediaPicker {
         }
         final total = result.assets.length;
         for (var i = 0; i < total; i++) {
-          emit(PickAssetEvent(result.assets[i], i, total));
+          final asset = result.assets[i];
+          if (liveEmitted.contains(asset.uri)) continue;
+          emit(PickAssetEvent(asset, i, total));
         }
         emit(PickFinished(result));
       } on MediaPickerException catch (e, st) {
@@ -373,6 +678,7 @@ class MediaPicker {
       } finally {
         finished = true;
         await progressSub?.cancel();
+        await liveSub?.cancel();
         await controller.close();
       }
     }
@@ -382,9 +688,24 @@ class MediaPicker {
       onCancel: () async {
         if (!finished) effectiveToken.cancel();
         await progressSub?.cancel();
+        await liveSub?.cancel();
       },
     );
     return controller.stream;
+  }
+
+  ({StreamSubscription<PickedAsset>? subscription, Set<String> emitted})
+  _trackLiveAssets(void Function(PickedAsset asset, int index) onLive) {
+    final platform = _platform;
+    if (platform is! PickedAssetStreamer) {
+      return (subscription: null, emitted: <String>{});
+    }
+    final emitted = <String>{};
+    var index = 0;
+    final sub = (platform as PickedAssetStreamer).pickedAssets.listen((asset) {
+      if (emitted.add(asset.uri)) onLive(asset, index++);
+    }, onError: (Object _) {});
+    return (subscription: sub, emitted: emitted);
   }
 
   /// Generates a JPEG thumbnail for [asset] with at most [maxDimension] pixels
@@ -453,6 +774,172 @@ class MediaPicker {
       return await thumb.readBytes();
     } finally {
       await deleteAsset(thumb);
+    }
+  }
+
+  PickOperation _startPickOperation({
+    required Object options,
+    required PickCancelToken cancelToken,
+    required bool isCapture,
+  }) {
+    final controller = StreamController<PickEvent>.broadcast();
+    final result = Completer<PickResult>();
+    StreamSubscription<PickProgress>? progressSub;
+    StreamSubscription<PickedAsset>? liveSub;
+
+    void emit(PickEvent event) {
+      if (!controller.isClosed) controller.add(event);
+    }
+
+    Future<void> run() async {
+      try {
+        emit(PickStarted(options));
+        progressSub = progress.listen((p) => emit(PickProgressEvent(p)));
+        Set<String> liveEmitted = const <String>{};
+        if (_platform is PickedAssetStreamer) {
+          final live = _trackLiveAssets(
+            (asset, index) => emit(PickAssetEvent(asset, index, 0, live: true)),
+          );
+          liveSub = live.subscription;
+          liveEmitted = live.emitted;
+        }
+        final resultValue =
+            isCapture
+                ? await captureWithCancel(
+                  options as CaptureMediaOptions,
+                  cancelToken,
+                )
+                : await pickWithCancel(
+                  options as PickMediaOptions,
+                  cancelToken,
+                );
+        if (resultValue.canceled) {
+          emit(PickFinished(resultValue));
+        } else {
+          final total = resultValue.assets.length;
+          for (var i = 0; i < total; i++) {
+            final asset = resultValue.assets[i];
+            if (liveEmitted.contains(asset.uri)) continue;
+            emit(PickAssetEvent(asset, i, total));
+          }
+          emit(PickFinished(resultValue));
+        }
+        if (!result.isCompleted) result.complete(resultValue);
+      } on MediaPickerException catch (e, st) {
+        if (e.code == MediaPickerErrorCode.canceled) {
+          emit(const PickCanceled());
+          if (!result.isCompleted) {
+            result.completeError(
+              e.withOperation(
+                isCapture
+                    ? MediaPickerErrorOperation.capture
+                    : MediaPickerErrorOperation.pick,
+              ),
+            );
+          }
+        } else {
+          emit(PickFailed(e, st));
+          if (!result.isCompleted) result.completeError(e, st);
+        }
+      } catch (e, st) {
+        emit(PickFailed(e, st));
+        if (!result.isCompleted) result.completeError(e, st);
+      } finally {
+        await progressSub?.cancel();
+        await liveSub?.cancel();
+        if (!controller.isClosed) await controller.close();
+      }
+    }
+
+    Future.microtask(run);
+    return PickOperation.internal(
+      options: options,
+      isCapture: isCapture,
+      cancelToken: cancelToken,
+      events: controller.stream,
+      result: result.future,
+    );
+  }
+
+  ProcessingOperation _startProcessing({
+    MediaSource? source,
+    required MediaProcessingOptions options,
+    required Future<PickedAsset> Function() run,
+  }) {
+    final token = PickCancelToken();
+    final controller = StreamController<TransferProgress>.broadcast();
+    final result = Completer<PickedAsset>();
+
+    void emit(TransferProgress event) {
+      if (!controller.isClosed) controller.add(event);
+    }
+
+    Future<void> execute() async {
+      try {
+        if (token.isCanceled) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'The processing operation was canceled before it started',
+            operation: MediaPickerErrorOperation.process,
+          );
+        }
+        emit(const TransferProgress(completed: 0, total: 1));
+        final asset = await _withCancelAsset(
+          run().then<Object>((a) => a),
+          token,
+        );
+        if (token.isCanceled) {
+          throw const MediaPickerException(
+            MediaPickerErrorCode.canceled,
+            'The processing operation was canceled',
+            operation: MediaPickerErrorOperation.process,
+          );
+        }
+        emit(const TransferProgress(completed: 1, total: 1));
+        if (!result.isCompleted) {
+          result.complete(asset as PickedAsset);
+        }
+      } on MediaPickerException catch (e) {
+        if (!result.isCompleted) {
+          result.completeError(
+            e.withOperation(MediaPickerErrorOperation.process),
+          );
+        }
+      } catch (e, st) {
+        if (!result.isCompleted) result.completeError(e, st);
+      } finally {
+        if (!controller.isClosed) await controller.close();
+      }
+    }
+
+    Future.microtask(execute);
+    return ProcessingOperation.internal(
+      source: source,
+      options: options,
+      cancelToken: token,
+      progress: controller.stream,
+      result: result.future,
+    );
+  }
+
+  Future<Object> _withCancelAsset(
+    Future<Object> operation,
+    PickCancelToken token,
+  ) {
+    final canceled = token.whenCanceled.then<Object>((_) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The operation was canceled',
+      );
+    });
+    return Future.any<Object>([operation, canceled]);
+  }
+
+  Future<T> _tagged<T>(String operation, Future<T> Function() run) async {
+    try {
+      return await run();
+    } on MediaPickerException catch (e) {
+      throw e.withOperation(operation);
     }
   }
 
@@ -641,6 +1128,92 @@ Future<Uint8List> generateThumbnail(
   at: at,
   quality: quality,
 );
+
+/// Starts a pick immediately and returns a [PickOperation]. See
+/// [MediaPicker.startPick].
+PickOperation startPickMedia([
+  PickMediaOptions options = const PickMediaOptions(),
+]) => MediaPicker.instance.startPick(options);
+
+/// Starts a capture immediately and returns a [PickOperation]. See
+/// [MediaPicker.startCapture].
+PickOperation startCaptureMedia([
+  CaptureMediaOptions options = const CaptureMediaOptions(),
+]) => MediaPicker.instance.startCapture(options);
+
+/// Starts a file processing operation. See [MediaPicker.startProcessFile].
+ProcessingOperation startProcessFile(
+  String path, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.startProcessFile(path, options);
+
+/// Starts a URI processing operation. See [MediaPicker.startProcessUri].
+ProcessingOperation startProcessUri(
+  String uri, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.startProcessUri(uri, options);
+
+/// Starts a bytes processing operation. See [MediaPicker.startProcessBytes].
+ProcessingOperation startProcessBytes(
+  Uint8List data,
+  String fileExtension, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.startProcessBytes(data, fileExtension, options);
+
+/// Starts a source import operation. See [MediaPicker.startImportMedia].
+ProcessingOperation startImportMedia(
+  MediaSource source, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.startImportMedia(source, options);
+
+/// Imports several sources in order. See [MediaPicker.importMediaList].
+Future<List<PickedAsset>> importMediaList(
+  List<MediaSource> sources, [
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+]) => MediaPicker.instance.importMediaList(sources, options);
+
+/// Saves an asset with progress and cancellation. See
+/// [MediaPicker.saveAssetStream].
+SaveOperation saveAssetStream(
+  PickedAsset asset, {
+  String? path,
+  int chunkSize = PickedAsset.defaultChunkSize,
+  PickCancelToken? cancelToken,
+}) => MediaPicker.instance.saveAssetStream(
+  asset,
+  path: path,
+  chunkSize: chunkSize,
+  cancelToken: cancelToken,
+);
+
+/// Re-opens a serialized asset handle. See [MediaPicker.openAssetHandle].
+Future<PickedAsset> openAssetHandle(PickedAssetHandle handle) =>
+    MediaPicker.instance.openAssetHandle(handle);
+
+/// Exports the default instance's cache summary. See [MediaPicker.cacheInfo].
+Future<MediaCacheInfo> cacheInfo() => MediaPicker.instance.cacheInfo();
+
+/// Lists files in the default instance's cache. See
+/// [MediaPicker.listCachedAssets].
+Future<List<CachedAssetInfo>> listCachedAssets() =>
+    MediaPicker.instance.listCachedAssets();
+
+/// Releases one cached asset. See [MediaPicker.releaseAsset].
+Future<void> releaseAsset(PickedAsset asset) =>
+    MediaPicker.instance.releaseAsset(asset);
+
+/// Reads a media source from the clipboard. See
+/// [MediaPicker.readClipboardMedia].
+Future<MediaSource?> readClipboardMedia({String? fileName, MediaKind? kind}) =>
+    MediaPicker.instance.readClipboardMedia(fileName: fileName, kind: kind);
+
+/// Reads and imports the first clipboard media item. See
+/// [MediaPicker.importClipboard].
+Future<PickedAsset?> importClipboard([
+  MediaProcessingOptions options = MediaProcessingOptions.none,
+  String? fileName,
+  MediaKind? kind,
+]) => MediaPicker.instance.importClipboard(options, fileName, kind);
 
 /// What this platform can do. See [MediaPicker.capabilities].
 Future<MediaPickerCapabilities> get mediaPickerCapabilities =>

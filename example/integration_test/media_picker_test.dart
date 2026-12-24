@@ -63,6 +63,70 @@ void main() {
     return Uint8List.fromList([0xFF, 0xD8, ...app1, ...jpeg.skip(2)]);
   }
 
+  Uint8List animatedGif() => Uint8List.fromList([
+    ...'GIF89a'.codeUnits,
+    1,
+    0,
+    1,
+    0,
+    0x80,
+    0,
+    0,
+    0,
+    0,
+    0,
+    255,
+    255,
+    255,
+    0x21,
+    0xF9,
+    0x04,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x2C,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    1,
+    0,
+    0,
+    0x02,
+    0x02,
+    0x44,
+    0x01,
+    0x00,
+    0x21,
+    0xF9,
+    0x04,
+    0x00,
+    0x0A,
+    0x00,
+    0x00,
+    0x00,
+    0x2C,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    1,
+    0,
+    0,
+    0x02,
+    0x02,
+    0x44,
+    0x01,
+    0x00,
+    0x3B,
+  ]);
+
   Future<({int width, int height})> decodeSize(Uint8List bytes) async {
     final codec = await ui.instantiateImageCodec(bytes);
     final frame = await codec.getNextFrame();
@@ -812,6 +876,234 @@ void main() {
     expect(asset.height, 2500);
     expect(File(asset.path!).lengthSync(), asset.fileSize);
     expect(asset.fileSize, greaterThan(0));
+  });
+
+  testWidgets('rich processing options crop, fit and strip metadata', (
+    tester,
+  ) async {
+    final png = await makePng(200, 100);
+    final shortened = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        maxDimension: 100,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([shortened.width, shortened.height], [100, 50]);
+
+    final square = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(aspectRatio: 1, format: OutputFormat.jpeg),
+    );
+    expect([square.width, square.height], [100, 100]);
+
+    final cropped = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        crop: CropRect(left: 0, top: 0, right: 0.5, bottom: 0.5),
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([cropped.width, cropped.height], [100, 50]);
+
+    final covered = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        maxWidth: 80,
+        maxHeight: 80,
+        fit: ImageFit.cover,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([covered.width, covered.height], [80, 80]);
+
+    final jpeg = await makeJpeg(64, 32);
+    final withExif = withExifMake(jpeg, 'NitroTest');
+    final kept = await processBytes(
+      withExif,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true),
+    );
+    expect(kept.exif?.make, 'NitroTest');
+    expect(await kept.readBytes(), withExif);
+
+    final stripped = await processBytes(
+      withExif,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true, stripMetadata: true),
+    );
+    expect(stripped.exif?.make, 'NitroTest');
+    final out = await stripped.readBytes();
+    final reread = await processBytes(
+      out,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true),
+    );
+    expect(reread.exif?.make, isNot('NitroTest'));
+    await deleteAsset(kept);
+    await deleteAsset(stripped);
+    await deleteAsset(reread);
+  });
+
+  testWidgets('preserveAnimation rejects animated image transforms', (
+    tester,
+  ) async {
+    final gif = animatedGif();
+    final passthrough = await processBytes(
+      gif,
+      'gif',
+      const MediaProcessingOptions(),
+    );
+    expect(await passthrough.readBytes(), gif);
+    await expectLater(
+      processBytes(
+        gif,
+        'gif',
+        const MediaProcessingOptions(format: OutputFormat.jpeg),
+      ),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.unsupportedOperation,
+            )
+            .having((e) => e.operation, 'operation', 'process'),
+      ),
+    );
+    final flattened = await processBytes(
+      gif,
+      'gif',
+      const MediaProcessingOptions(
+        format: OutputFormat.jpeg,
+        preserveAnimation: false,
+      ),
+    );
+    expect(flattened.width, 1);
+    expect(flattened.height, 1);
+    await deleteAsset(passthrough);
+    await deleteAsset(flattened);
+  });
+
+  testWidgets('cache inspection, handles, release and saveAssetStream', (
+    tester,
+  ) async {
+    await clearCache();
+    final png = await makePng(64, 32);
+    final asset = await processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    expect(asset.path, isNotNull);
+    final cached = await listCachedAssets();
+    expect(cached.any((c) => c.path == asset.path), isTrue);
+    final info = await cacheInfo();
+    expect(info.fileCount, greaterThanOrEqualTo(1));
+    expect(info.totalBytes, greaterThanOrEqualTo(asset.fileSize));
+
+    final handle = asset.toHandle();
+    final restored = await openAssetHandle(
+      PickedAssetHandle.fromJson(handle.toJson()),
+    );
+    expect(await restored.readBytes(), await asset.readBytes());
+
+    final dir = await Directory.systemTemp.createTemp('nitro_picker_save_');
+    final outPath = '${dir.path}/nested/out.jpg';
+    final op = saveAssetStream(asset, path: outPath, chunkSize: 64);
+    final progress = <TransferProgress>[];
+    final sub = op.progress.listen(progress.add);
+    await op.result;
+    await Future<void>.delayed(Duration.zero);
+    await sub.cancel();
+    expect(File(outPath).existsSync(), isTrue);
+    expect(File(outPath).readAsBytesSync(), await asset.readBytes());
+    expect(progress.first.completed, 0);
+    expect(progress.last.fraction, 1);
+    expect(progress.length, greaterThan(2));
+
+    final canceled = PickCancelToken()..cancel();
+    await expectLater(
+      saveAssetStream(
+        asset,
+        path: '${dir.path}/canceled.jpg',
+        cancelToken: canceled,
+      ).result,
+      throwsA(
+        isA<MediaPickerException>()
+            .having((e) => e.code, 'code', MediaPickerErrorCode.canceled)
+            .having((e) => e.operation, 'operation', 'saveAsset'),
+      ),
+    );
+    expect(File('${dir.path}/canceled.jpg').existsSync(), isFalse);
+
+    await deleteAsset(asset);
+    expect(
+      (await listCachedAssets()).any((c) => c.path == asset.path),
+      isFalse,
+    );
+    await expectLater(
+      openAssetHandle(handle),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.processingFailed,
+            )
+            .having((e) => e.operation, 'operation', 'openHandle'),
+      ),
+    );
+    await restored.release();
+    await dir.delete(recursive: true);
+  });
+
+  testWidgets('processing operations and structured error operations', (
+    tester,
+  ) async {
+    final png = await makePng(120, 60);
+    final op = startProcessBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(maxDimension: 60, format: OutputFormat.jpeg),
+    );
+    final progress = <TransferProgress>[];
+    final sub = op.progress.listen(progress.add);
+    final asset = await op.result;
+    await Future<void>.delayed(Duration.zero);
+    await sub.cancel();
+    expect([asset.width, asset.height], [60, 30]);
+    expect(progress.first.completed, 0);
+    expect(progress.last.fraction, 1);
+    await asset.release();
+
+    try {
+      await processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(maxDimension: 0),
+      );
+      fail('expected MediaPickerException');
+    } on MediaPickerException catch (e) {
+      expect(e.code, MediaPickerErrorCode.invalidOptions);
+      expect(e.operation, MediaPickerErrorOperation.process);
+    }
+    await expectLater(
+      readClipboardMedia(),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.unsupportedOperation,
+            )
+            .having((e) => e.operation, 'operation', 'clipboard'),
+      ),
+    );
   });
 
   testWidgets('pending result is null without a pending pick', (tester) async {

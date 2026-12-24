@@ -72,6 +72,13 @@ inline void postBool(int64_t port, bool value) {
     Dart_PostCObject_DL(port, &obj);
 }
 
+inline void postString(int64_t port, const std::string& value) {
+    Dart_CObject obj;
+    obj.type = Dart_CObject_kString;
+    obj.value.as_string = const_cast<char*>(value.c_str());
+    Dart_PostCObject_DL(port, &obj);
+}
+
 inline void postOwnedBlob(int64_t port, uint8_t* blob) {
     if (blob == nullptr) {
         postNull(port);
@@ -391,6 +398,134 @@ inline std::string fileUri(const std::string& rawPath) {
                        ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'));
     if (drive) return "file:///" + enc;                       // Windows: C:/...
     return "file://" + enc;
+}
+
+struct ImageGeometryPlan {
+    double left = 0.0;
+    double top = 0.0;
+    double right = 1.0;
+    double bottom = 1.0;
+    int64_t cropW = 1;
+    int64_t cropH = 1;
+    int64_t targetW = 1;
+    int64_t targetH = 1;
+    bool fullCrop = true;
+    bool cover = false;
+};
+
+inline ImageGeometryPlan planImageGeometry(int64_t displayedW,
+                                           int64_t displayedH,
+                                           const NativePickerOptions& options) {
+    ImageGeometryPlan g;
+    if (options.hasCrop) {
+        g.left = std::clamp(options.cropLeft, 0.0, 1.0);
+        g.top = std::clamp(options.cropTop, 0.0, 1.0);
+        g.right = std::clamp(options.cropRight, 0.0, 1.0);
+        g.bottom = std::clamp(options.cropBottom, 0.0, 1.0);
+    }
+    const double dispW = (double)std::max<int64_t>(displayedW, 1);
+    const double dispH = (double)std::max<int64_t>(displayedH, 1);
+    auto centerCropToRatio = [&](double ratio) {
+        if (ratio <= 0.0) return;
+        const double w = g.right - g.left;
+        const double h = g.bottom - g.top;
+        if (w <= 0.0 || h <= 0.0) return;
+        const double current = (w * dispW) / (h * dispH);
+        if (current > ratio) {
+            const double newW = h * dispH * ratio / dispW;
+            const double dx = (w - newW) / 2.0;
+            g.left += dx;
+            g.right -= dx;
+        } else if (current < ratio) {
+            const double newH = w * dispW / ratio / dispH;
+            const double dy = (h - newH) / 2.0;
+            g.top += dy;
+            g.bottom -= dy;
+        }
+    };
+    if (options.aspectRatio > 0.0) centerCropToRatio(options.aspectRatio);
+    g.cover = options.fitMode == 1 && options.maxWidth > 0 && options.maxHeight > 0;
+    if (g.cover) centerCropToRatio((double)options.maxWidth / (double)options.maxHeight);
+
+    g.cropW = std::max<int64_t>(1, (int64_t)((g.right - g.left) * dispW + 0.5));
+    g.cropH = std::max<int64_t>(1, (int64_t)((g.bottom - g.top) * dispH + 0.5));
+    double scale = 1.0;
+    if (g.cover) {
+        scale = std::max((double)options.maxWidth / (double)g.cropW,
+                         (double)options.maxHeight / (double)g.cropH);
+    } else {
+        if (options.maxWidth > 0 && g.cropW > options.maxWidth) {
+            scale = std::min(scale, (double)options.maxWidth / (double)g.cropW);
+        }
+        if (options.maxHeight > 0 && g.cropH > options.maxHeight) {
+            scale = std::min(scale, (double)options.maxHeight / (double)g.cropH);
+        }
+    }
+    if (scale > 1.0) scale = 1.0;
+    g.targetW = std::max<int64_t>(1, std::min<int64_t>(g.cropW, (int64_t)((double)g.cropW * scale + 0.5)));
+    g.targetH = std::max<int64_t>(1, std::min<int64_t>(g.cropH, (int64_t)((double)g.cropH * scale + 0.5)));
+    g.fullCrop = g.left <= 0.0 && g.top <= 0.0 && g.right >= 1.0 && g.bottom >= 1.0;
+    return g;
+}
+
+inline bool isAnimatedImageData(const uint8_t* data, size_t size, const std::string& ext) {
+    if (data == nullptr || size == 0) return false;
+    const std::string e = normalizeExt(ext);
+    if (e == "gif") {
+        if (size < 13) return false;
+        size_t offset = 13;
+        if ((data[10] & 0x80) != 0) offset += 3 * (1u << ((data[10] & 0x07) + 1));
+        int frames = 0;
+        while (offset < size) {
+            const uint8_t block = data[offset++];
+            if (block == 0x3B) break;
+            if (block == 0x21) {
+                if (offset >= size) break;
+                offset++;
+                while (offset < size) {
+                    const size_t len = data[offset++];
+                    if (len == 0) break;
+                    offset += len;
+                }
+            } else if (block == 0x2C) {
+                frames++;
+                if (frames > 1) return true;
+                if (offset + 9 > size) break;
+                const uint8_t flags = data[offset + 8];
+                offset += 9;
+                if ((flags & 0x80) != 0) offset += 3 * (1u << ((flags & 0x07) + 1));
+                offset++;
+                while (offset < size) {
+                    const size_t len = data[offset++];
+                    if (len == 0) break;
+                    offset += len;
+                }
+            } else {
+                break;
+            }
+        }
+        return false;
+    }
+    if (e == "png") {
+        for (size_t i = 0; i + 4 <= size; i++) {
+            if (data[i] == 0x61 && data[i + 1] == 0x63 && data[i + 2] == 0x54 && data[i + 3] == 0x4C) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (e == "webp") {
+        if (size >= 21 && data[12] == 0x56 && data[13] == 0x50 && data[14] == 0x38 && data[15] == 0x58) {
+            return (data[20] & 0x02) != 0;
+        }
+        for (size_t i = 12; i + 4 <= size; i++) {
+            if (data[i] == 0x41 && data[i + 1] == 0x4E && data[i + 2] == 0x49 && data[i + 3] == 0x4D) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 inline PickedMedia makePicked(const fs::path& path,

@@ -20,7 +20,14 @@ export 'src/platform.dart' show MediaPickerPlatform;
 /// Every capability flag defaults to `false`. Pass a
 /// [MediaPickerCapabilities] with the flags the test needs. Mutate the fields
 /// between calls to change behavior.
-class FakeMediaPickerPlatform implements MediaPickerPlatform {
+class FakeMediaPickerPlatform
+    implements
+        MediaPickerPlatform,
+        AssetHandleResolver,
+        CacheInspector,
+        StreamingAssetSaver,
+        MediaClipboardReader,
+        PickedAssetStreamer {
   FakeMediaPickerPlatform({
     this.capabilitiesValue = MediaPickerCapabilities.none,
     this.pickResult = const PickResult.canceled(),
@@ -34,6 +41,10 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
     this.cancelResult = true,
     this.processedAsset,
     this.uriError,
+    this.resolvedAsset,
+    this.cacheInfoValue = MediaCacheInfo.empty,
+    this.cachedAssetsValue = const <CachedAssetInfo>[],
+    this.clipboardMedia,
   });
 
   /// Returned by [capabilities].
@@ -73,6 +84,18 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   /// When set, [processUri] throws this instead of returning an asset.
   Object? uriError;
 
+  /// Returned by [openAssetHandle]. Defaults to a fake asset.
+  PickedAsset? resolvedAsset;
+
+  /// Returned by [cacheInfo].
+  MediaCacheInfo cacheInfoValue;
+
+  /// Returned by [listCachedAssets].
+  List<CachedAssetInfo> cachedAssetsValue;
+
+  /// Returned by [readClipboardMedia].
+  MediaSource? clipboardMedia;
+
   // ── Recorded calls ──────────────────────────────────────────────────────
 
   int capabilitiesCalls = 0;
@@ -96,9 +119,17 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
   int cancelActivePickerCalls = 0;
   final StreamController<PickProgress> _progressController =
       StreamController<PickProgress>.broadcast();
+  final StreamController<PickedAsset> _pickedAssetController =
+      StreamController<PickedAsset>.broadcast();
 
   /// Pushes a progress event to [progress] listeners.
   void emitProgress(PickProgress event) => _progressController.add(event);
+
+  /// Pushes a live picked-asset event to [pickedAssets] listeners.
+  void emitPickedAsset(PickedAsset asset) => _pickedAssetController.add(asset);
+
+  @override
+  Stream<PickedAsset> get pickedAssets => _pickedAssetController.stream;
 
   /// A ready-made image asset backed by a byte reader.
   static PickedAsset fakeAsset({
@@ -111,6 +142,7 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
     int height = 100,
     int durationMs = 0,
     Uint8List? bytes,
+    Future<void> Function()? release,
   }) {
     final data = bytes ?? Uint8List.fromList([1, 2, 3]);
     return PickedAsset(
@@ -124,6 +156,7 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
       fileName: fileName,
       durationMs: durationMs,
       readBytes: () async => data,
+      release: release,
     );
   }
 
@@ -237,4 +270,46 @@ class FakeMediaPickerPlatform implements MediaPickerPlatform {
     lastThumbnailTimeMs = timeMs;
     return thumbnailResult ?? Uint8List.fromList([0xFF, 0xD8, 0xFF]);
   }
+
+  @override
+  Future<PickedAsset> openAssetHandle(PickedAssetHandle handle) async {
+    return resolvedAsset ?? fakeAsset(fileName: handle.fileName);
+  }
+
+  @override
+  Future<MediaCacheInfo> cacheInfo() async => cacheInfoValue;
+
+  @override
+  Future<List<CachedAssetInfo>> listCachedAssets() async => cachedAssetsValue;
+
+  @override
+  Future<void> saveAssetStream(
+    PickedAsset asset, {
+    String? path,
+    required int chunkSize,
+    required void Function(int completed, int total) onProgress,
+    required PickCancelToken cancelToken,
+  }) async {
+    if (cancelToken.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The save was canceled',
+      );
+    }
+    onProgress(0, asset.fileSize);
+    await saveAsset(asset, path: path);
+    if (cancelToken.isCanceled) {
+      throw const MediaPickerException(
+        MediaPickerErrorCode.canceled,
+        'The save was canceled',
+      );
+    }
+    onProgress(asset.fileSize, asset.fileSize);
+  }
+
+  @override
+  Future<MediaSource?> readClipboardMedia({
+    String? fileName,
+    MediaKind? kind,
+  }) async => clipboardMedia;
 }

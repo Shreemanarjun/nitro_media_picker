@@ -11,7 +11,13 @@ import 'dart:typed_data';
 import 'package:nitro_media_picker/nitro_media_picker.dart';
 import 'package:nitro_media_picker/src/backend_web.dart';
 import 'package:nitro_media_picker/web.dart'
-    show PickedAssetWeb, WebBlobMediaSource, WebFileMediaSource, WebMediaPicker;
+    show
+        PickedAssetWeb,
+        WebBlobMediaSource,
+        WebFileMediaSource,
+        WebMediaPicker,
+        droppedWebMediaSources,
+        importDroppedWebMedia;
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;
 
@@ -668,6 +674,238 @@ void main() {
       expect(await picker.getPendingResult(), isNull);
     },
   );
+
+  test('maxDimension, contain, cover, aspect ratio and crop', () async {
+    final png = await _encodeCanvas(200, 100, 'image/png');
+    final shortened = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        maxDimension: 100,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([shortened.width, shortened.height], [100, 50]);
+
+    final square = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(aspectRatio: 1, format: OutputFormat.jpeg),
+    );
+    expect([square.width, square.height], [100, 100]);
+
+    final cropped = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        crop: CropRect(left: 0, top: 0, right: 0.5, bottom: 0.5),
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([cropped.width, cropped.height], [100, 50]);
+
+    final covered = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        maxWidth: 80,
+        maxHeight: 80,
+        fit: ImageFit.cover,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([covered.width, covered.height], [80, 80]);
+
+    final contained = await platform.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(
+        maxWidth: 80,
+        maxHeight: 80,
+        format: OutputFormat.jpeg,
+      ),
+    );
+    expect([contained.width, contained.height], [80, 40]);
+  });
+
+  test('stripMetadata re-encodes and removes source EXIF', () async {
+    await platform.clearCache();
+    final jpeg = await _encodeCanvas(64, 32, 'image/jpeg');
+    final withExif = _withExifMake(jpeg);
+    final kept = await platform.processBytes(
+      withExif,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true),
+    );
+    expect(kept.exif?.make, 'NitroTest');
+    expect(await kept.readBytes(), withExif);
+
+    final stripped = await platform.processBytes(
+      withExif,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true, stripMetadata: true),
+    );
+    expect(stripped.exif?.make, 'NitroTest');
+    final out = await stripped.readBytes();
+    final reread = await platform.processBytes(
+      out,
+      'jpg',
+      const MediaProcessingOptions(includeExif: true),
+    );
+    expect(reread.exif?.make, isNot('NitroTest'));
+    await platform.clearCache();
+  });
+
+  test('preserveAnimation rejects transforms of animated GIFs', () async {
+    final gif = _animatedGif();
+    final passthrough = await platform.processBytes(
+      gif,
+      'gif',
+      const MediaProcessingOptions(),
+    );
+    expect(await passthrough.readBytes(), gif);
+    await expectLater(
+      platform.processBytes(
+        gif,
+        'gif',
+        const MediaProcessingOptions(format: OutputFormat.jpeg),
+      ),
+      throwsA(
+        isA<MediaPickerException>().having(
+          (e) => e.code,
+          'code',
+          MediaPickerErrorCode.unsupportedOperation,
+        ),
+      ),
+    );
+    final flattened = await platform.processBytes(
+      gif,
+      'gif',
+      const MediaProcessingOptions(
+        format: OutputFormat.jpeg,
+        preserveAnimation: false,
+      ),
+    );
+    expect(flattened.width, 1);
+    expect(flattened.height, 1);
+    await platform.clearCache();
+  });
+
+  test('cache inspection, release and serialized asset handles', () async {
+    await platform.clearCache();
+    final png = await _encodeCanvas(40, 20, 'image/png');
+    final picker = MediaPicker(platform: platform);
+    final asset = await picker.processBytes(
+      png,
+      'png',
+      const MediaProcessingOptions(format: OutputFormat.jpeg),
+    );
+    final list = await picker.listCachedAssets();
+    expect(list, hasLength(1));
+    expect(list.single.uri, asset.uri);
+    expect(list.single.fileName, asset.fileName);
+    expect(list.single.sizeBytes, asset.fileSize);
+    final info = await picker.cacheInfo();
+    expect(info.fileCount, 1);
+    expect(info.totalBytes, asset.fileSize);
+    expect(info.oldest, isNotNull);
+
+    final handle = asset.toHandle();
+    final restored = await picker.openAssetHandle(
+      PickedAssetHandle.fromJson(handle.toJson()),
+    );
+    expect(restored.fileName, asset.fileName);
+    expect(await restored.readBytes(), await asset.readBytes());
+
+    await asset.release();
+    expect(await picker.listCachedAssets(), isEmpty);
+    expect((await picker.cacheInfo()).fileCount, 0);
+    await expectLater(
+      picker.openAssetHandle(handle),
+      throwsA(
+        isA<MediaPickerException>()
+            .having(
+              (e) => e.code,
+              'code',
+              MediaPickerErrorCode.processingFailed,
+            )
+            .having((e) => e.operation, 'operation', 'openHandle'),
+      ),
+    );
+    await restored.release();
+  });
+
+  test(
+    'saveAssetStream validates, reports progress and honors cancellation',
+    () async {
+      await platform.clearCache();
+      final png = await _encodeCanvas(16, 16, 'image/png');
+      final asset = await platform.processBytes(
+        png,
+        'png',
+        const MediaProcessingOptions(format: OutputFormat.jpeg),
+      );
+      final picker = MediaPicker(platform: platform);
+      final op = picker.saveAssetStream(asset);
+      final progress = <TransferProgress>[];
+      final sub = op.progress.listen(progress.add);
+      await op.result;
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+      expect(progress.first.completed, 0);
+      expect(progress.last.fraction, 1);
+
+      final canceled = PickCancelToken()..cancel();
+      await expectLater(
+        picker.saveAssetStream(asset, cancelToken: canceled).result,
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.canceled,
+          ),
+        ),
+      );
+      await expectLater(
+        picker.saveAssetStream(asset, chunkSize: 0).result,
+        throwsA(
+          isA<MediaPickerException>().having(
+            (e) => e.code,
+            'code',
+            MediaPickerErrorCode.invalidOptions,
+          ),
+        ),
+      );
+      await platform.clearCache();
+    },
+  );
+
+  test(
+    'drop source adapters extract no files from an empty transfer',
+    () async {
+      final transfer = web.DataTransfer();
+      expect(droppedWebMediaSources(transfer), isEmpty);
+      expect(await importDroppedWebMedia(transfer), isEmpty);
+    },
+  );
+}
+
+Uint8List _animatedGif() {
+  // Two 1x1 frames, black then white, with a global color table.
+  final bytes = <int>[
+    ...'GIF89a'.codeUnits,
+    1, 0, 1, 0, // logical screen 1x1
+    0x80, 0, 0, // global color table, black background
+    0, 0, 0, 255, 255, 255, // colors
+    0x21, 0xF9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // graphic control
+    0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, // image descriptor 1x1
+    0x02, 0x02, 0x44, 0x01, 0x00, // LZW image data
+    0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00, // graphic control
+    0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+    0x02, 0x02, 0x44, 0x01, 0x00,
+    0x3B, // trailer
+  ];
+  return Uint8List.fromList(bytes);
 }
 
 Future<Uint8List> _makeWebm() async {

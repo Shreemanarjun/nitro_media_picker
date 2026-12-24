@@ -135,9 +135,13 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
     const int64_t displayedH = swapped ? rawW : rawH;
     const std::string exifJson = options.includeExif ? buildExifJson(raw, orientation) : "";
     const std::string ext = mmp::normalizeExt(sourceExt);
-    const bool noResize = options.maxWidth <= 0 && options.maxHeight <= 0;
+    const mmp::ImageGeometryPlan geometry = mmp::planImageGeometry(displayedW, displayedH, options);
+    const bool needsReencode =
+        options.format != NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL ||
+        !geometry.fullCrop || geometry.targetW != displayedW || geometry.targetH != displayedH ||
+        options.stripMetadata;
 
-    if (options.format == NITRO_NITRO_MEDIA_PICKER_NATIVEOUTPUTFORMAT_ORIGINAL && noResize) {
+    if (!needsReencode) {
         const fs::path dest = mmp::uniqueFile(ext);
         bool wrote = false;
         if (sourceFile != nullptr) {
@@ -154,28 +158,60 @@ PickedMedia processPixbuf(GdkPixbuf* raw,
         return mmp::makePicked(dest, NITRO_NITRO_MEDIA_PICKER_NATIVEMEDIAKIND_IMAGE, mime, displayedW, displayedH, 0, exifJson);
     }
 
+    if (options.preserveAnimation) {
+        std::vector<uint8_t> probe;
+        const uint8_t* probeData = nullptr;
+        size_t probeSize = 0;
+        if (sourceBytes != nullptr) {
+            probeData = sourceBytes->data();
+            probeSize = sourceBytes->size();
+        } else if (sourceFile != nullptr && mmp::readFileBytes(*sourceFile, probe)) {
+            probeData = probe.data();
+            probeSize = probe.size();
+        }
+        if (mmp::isAnimatedImageData(probeData, probeSize, ext)) {
+            throw std::runtime_error(
+                "E_UNSUPPORTED_OPERATION: Animated images cannot be transformed while preserveAnimation is true; set preserveAnimation: false to flatten the animation");
+        }
+    }
+
     GdkPixbuf* oriented = applyOrientation(raw, orientation);
     if (oriented == nullptr) {
         throw std::runtime_error("E_PROCESSING_FAILED: Could not orient image");
     }
-    double scale = 1.0;
-    const int64_t orW = gdk_pixbuf_get_width(oriented);
-    const int64_t orH = gdk_pixbuf_get_height(oriented);
-    if (options.maxWidth > 0 && orW > options.maxWidth) {
-        scale = std::min(scale, (double)options.maxWidth / (double)orW);
+    GdkPixbuf* cropInput = oriented;
+    if (!geometry.fullCrop) {
+        const int decW = gdk_pixbuf_get_width(oriented);
+        const int decH = gdk_pixbuf_get_height(oriented);
+        int sx = (int)std::lround(geometry.left * (double)decW);
+        int sy = (int)std::lround(geometry.top * (double)decH);
+        int ex = (int)std::lround(geometry.right * (double)decW);
+        int ey = (int)std::lround(geometry.bottom * (double)decH);
+        sx = std::clamp(sx, 0, std::max(0, decW - 1));
+        sy = std::clamp(sy, 0, std::max(0, decH - 1));
+        ex = std::clamp(ex, sx + 1, decW);
+        ey = std::clamp(ey, sy + 1, decH);
+        GdkPixbuf* sub = gdk_pixbuf_new_subpixbuf(oriented, sx, sy, ex - sx, ey - sy);
+        GdkPixbuf* cropCopy = sub != nullptr ? gdk_pixbuf_copy(sub) : nullptr;
+        if (sub != nullptr) g_object_unref(sub);
+        g_object_unref(oriented);
+        oriented = nullptr;
+        if (cropCopy == nullptr) {
+            throw std::runtime_error("E_PROCESSING_FAILED: Could not crop image");
+        }
+        cropInput = cropCopy;
     }
-    if (options.maxHeight > 0 && orH > options.maxHeight) {
-        scale = std::min(scale, (double)options.maxHeight / (double)orH);
-    }
-    const int targetW = (int)std::max<int64_t>(1, (int64_t)(orW * scale + 0.5));
-    const int targetH = (int)std::max<int64_t>(1, (int64_t)(orH * scale + 0.5));
+    const int64_t orW = gdk_pixbuf_get_width(cropInput);
+    const int64_t orH = gdk_pixbuf_get_height(cropInput);
+    const int targetW = (int)std::max<int64_t>(1, std::min<int64_t>(orW, geometry.targetW));
+    const int targetH = (int)std::max<int64_t>(1, std::min<int64_t>(orH, geometry.targetH));
 
     GdkPixbuf* finalPixbuf = nullptr;
     if (targetW != orW || targetH != orH) {
-        finalPixbuf = gdk_pixbuf_scale_simple(oriented, targetW, targetH, GDK_INTERP_BILINEAR);
-        g_object_unref(oriented);
+        finalPixbuf = gdk_pixbuf_scale_simple(cropInput, targetW, targetH, GDK_INTERP_BILINEAR);
+        g_object_unref(cropInput);
     } else {
-        finalPixbuf = oriented;
+        finalPixbuf = cropInput;
     }
     if (finalPixbuf == nullptr) {
         throw std::runtime_error("E_PROCESSING_FAILED: Could not scale image");
@@ -389,6 +425,10 @@ void processPickedPaths(std::vector<std::string> paths,
                         throw std::runtime_error("E_UNSUPPORTED_MEDIA: Picked item is not one of the requested media kinds");
                     }
                     results[index] = video ? processVideoFile(path) : processImageFile(path, options);
+                    if (owner != nullptr) {
+                        PickedMedia live = results[index];
+                        owner->emit_onPickedAsset(live.toNativeBuffer());
+                    }
                     emitProgress(owner, 1, done.fetch_add(1) + 1, (int64_t)paths.size());
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(errorMutex);
@@ -536,6 +576,10 @@ public:
             mmp::reportException(err, e.what());
             mmp::postNull(dartPort);
         }
+    }
+
+    void cacheDirectory(NitroError*, int64_t dartPort) override {
+        mmp::postString(dartPort, mmp::cacheDir().u8string());
     }
 
     void processEncodedImage(const uint8_t* data, size_t dataLength, const std::string& fileExtension,
