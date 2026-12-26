@@ -26,13 +26,24 @@
 - Opt-in gallery layer in `package:nitro_media_picker/gallery.dart` for custom picker UIs: permission status, albums, paginated assets, native thumbnails, original downloads, save, and delete on Android MediaStore and iOS PhotoKit. The system picker stays permission-free.
 - Custom picker example screen with album tabs, paginated grid, selection badges, limited-access banner, camera tile, and thumbnail cache sizing.
 
+## Screenshots
+
+Android example showing both picking modes.
+
+| System picker | Custom gallery picker |
+| --- | --- |
+| ![Native Android photo picker with two photos selected](doc/screenshots/system-picker.png) | ![Custom gallery picker with three photos selected](doc/screenshots/custom-gallery-picker.png) |
+| Native Android Photo Picker — no photo-library permission required. | Opt-in `gallery.dart` layer — albums, camera tile, native thumbnails and selection badges. |
+| ![System-picked photos returned to the app with metadata](doc/screenshots/system-picker-result.png) | ![Gallery-picked photos returned to the app with metadata](doc/screenshots/custom-gallery-picker-result.png) |
+| Picked assets returned with dimensions, MIME type and cache path. | Selected originals imported through `galleryFile` into the same `PickedAsset` API. |
+
 ## Install
 
 ```yaml
 dependencies:
   flutter:
     sdk: flutter
-  nitro_media_picker: ^1.2.0
+  nitro_media_picker: ^1.2.1
 ```
 
 Requires Dart 3.7 or later and `nitro` ^1.0.0. Flutter apps require Flutter 3.29 or later. DartNative apps resolve the pure-Dart core without the Flutter SDK.
@@ -275,7 +286,7 @@ dependencies:
   dartnative_ios: ^1.0.0
   dartnative_android: ^1.0.0
   nitro: ^1.0.0
-  nitro_media_picker: ^1.2.0
+  nitro_media_picker: ^1.2.1
 ```
 
 Run `dn pub get`. DartNative adds `NitroMediaPickerPlugin` to the generated Android plugin registrant. The Dart API needs no extra registrant call: import `package:nitro_media_picker/nitro_media_picker.dart` and use the quick-start code.

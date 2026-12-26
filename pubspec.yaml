@@ -2,7 +2,7 @@ name: nitro_media_picker
 description: >-
   High-performance all-platform Flutter media picker: native system pickers and
   camera via Nitro FFI, with resizing, EXIF, video trimming and thumbnails.
-version: 1.2.0
+version: 1.2.1
 homepage: https://github.com/Shreemanarjun/nitro_media_picker
 repository: https://github.com/Shreemanarjun/nitro_media_picker
 issue_tracker: https://github.com/Shreemanarjun/nitro_media_picker/issues

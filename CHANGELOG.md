@@ -1,3 +1,9 @@
+## 1.2.1
+
+### Docs
+
+- README: added Android screenshots of the native system picker and the opt-in custom gallery picker, including the imported-asset result screens.
+
 ## 1.2.0
 
 ### Added
